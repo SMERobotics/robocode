@@ -7,6 +7,24 @@ import org.junit.Test;
 import static org.junit.Assert.*;
 
 public class FieldCoordinatesTest {
+    @Test public void parkingUsesPerpendicularLegsWithChassisClearanceForBothAlliances() {
+        for (Alliance alliance : Alliance.values()) {
+            Pose shooting = FieldCoordinates.moveRight(FieldCoordinates.startPose(alliance, 32, 8), 3);
+            Pose park = alliance == Alliance.RED ? new Pose(9, 111, Math.PI / 2)
+                    : new Pose(135, 33, 3 * Math.PI / 2);
+            Pose corner = FieldCoordinates.parkCorner(shooting, park);
+            // Long leg stays away from the side walls; final leg stays away from the end walls.
+            // The start leaves its touching wall and the final approach enters the loading zone.
+            assertTrue(Math.min(corner.x(), 144 - corner.x()) - 8 >= 24);
+            assertTrue(Math.min(corner.y(), 144 - corner.y()) - 8 >= 24);
+            assertEquals(0, (corner.x() - shooting.x()) * (park.x() - corner.x())
+                    + (corner.y() - shooting.y()) * (park.y() - corner.y()), 1e-9);
+            assertEquals(103, shooting.distance(corner), 1e-9);
+            assertEquals(26, corner.distance(park), 1e-9);
+            assertEquals(1, Math.min(park.x(), 144 - park.x()) - 8, 1e-9);
+        }
+    }
+
     @Test public void startAndShootingPosesAreMirroredAndTouchTheirOwnWalls() {
         Pose red = FieldCoordinates.startPose(Alliance.RED, 24 + 8, 8);
         Pose blue = FieldCoordinates.startPose(Alliance.BLUE, 24 + 8, 8);

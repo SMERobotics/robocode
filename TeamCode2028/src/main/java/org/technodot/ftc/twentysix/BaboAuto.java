@@ -2,7 +2,6 @@ package org.technodot.ftc.twentysix;
 
 import com.pedropathing.follower.Follower;
 import com.pedropathing.math.Pose;
-import com.pedropathing.paths.Path;
 import com.qualcomm.hardware.lynx.LynxModule;
 import com.qualcomm.robotcore.eventloop.opmode.OpMode;
 
@@ -31,6 +30,8 @@ public abstract class BaboAuto extends OpMode {
     private AutoSequence runtime;
     private Pose startPose;
     private Pose shootingPose;
+    private Pose parkPose;
+    private Pose parkCorner;
     private HiveObservation observation;
     private int shotsFed;
     private long readySince;
@@ -58,6 +59,15 @@ public abstract class BaboAuto extends OpMode {
         startPose = FieldCoordinates.startPose(alliance, Configuration.AUTO_CENTER_FROM_ALLIANCE_WALL,
                 Configuration.AUTO_CENTER_FROM_STARTING_WALL);
         shootingPose = FieldCoordinates.moveRight(startPose, Configuration.AUTO_MOVE_RIGHT_INCHES);
+        if (alliance == Alliance.BLUE) shootingPose = FieldCoordinates.moveRight(shootingPose, 1);
+        // Figure 9-2: BLUE loading zone is on the audience end of its side wall; RED is opposite.
+        double parkX = Configuration.AUTO_PARK_CENTER_FROM_ALLIANCE_WALL;
+        double parkY = FieldCoordinates.FIELD_SIZE - Configuration.AUTO_PARK_CENTER_FROM_AUDIENCE_WALL;
+        parkPose = alliance == Alliance.RED ? new Pose(parkX, parkY, startPose.heading())
+                : new Pose(FieldCoordinates.FIELD_SIZE - parkX,
+                        FieldCoordinates.FIELD_SIZE - parkY, startPose.heading());
+        if (alliance == Alliance.BLUE) parkPose = FieldCoordinates.moveRight(parkPose, -26);
+        parkCorner = FieldCoordinates.parkCorner(shootingPose, parkPose);
         follower.setPose(startPose);
         follower.drivetrain.stop();
 
@@ -76,17 +86,20 @@ public abstract class BaboAuto extends OpMode {
     }
 
     private void configureSequence() {
-        Path moveRight = line(startPose, shootingPose).constant(startPose.heading());
         runtime = new AutoSequence()
                 .then("move right and spin up", () -> {
                     extake.extakeTargetVelocity = Configuration.AUTO_SHOOT_VELOCITY;
                     extake.servoExtake.setPosition(DeviceExtake.SERVO_POLLEN_POS);
-                    follower.follow(moveRight);
+                    // This short move needs endpoint correction while settling, before arrival is accepted.
+                    follower.hold(shootingPose);
                 })
                 .await("reach shooting position", Configuration.AUTO_MOVE_TIMEOUT_MS, this::atShootingPose)
-                .then("hold shooting position", () -> follower.hold(shootingPose));
+                .then("stop drivetrain for shooting", () -> {
+                    follower.stop();
+                    follower.drivetrain.stop();
+                });
 
-        for (int shot = 1; shot <= 4; shot++) {
+        for (int shot = 1; shot <= Configuration.AUTO_FEED_PULSES; shot++) {
             final int shotNumber = shot;
             runtime.then("prepare pollen " + shot, () -> readySince = 0)
                     .await("aim and recover speed for pollen " + shot,
@@ -100,6 +113,26 @@ public abstract class BaboAuto extends OpMode {
                     })
                     .delay("separate pollen " + shot, Configuration.AUTO_BETWEEN_SHOTS_MS);
         }
+        runtime.then("drive downfield to park corner", () -> {
+                    controls.shooting = false;
+                    extake.extakeTargetVelocity = 0;
+                    extake.motorExtake.setVelocity(0);
+                    intake.transferPos = DeviceIntake.TRANSFER_CLOSED_POS;
+                    intake.servoTransfer.setPosition(intake.transferPos);
+                    // Long leg stays on the shooting X, over 24 inches from the side wall
+                    // even with the chassis half-width. Only the final leg approaches that wall.
+                    follower.follow(line(follower.pose(), parkCorner).constant(parkCorner.heading()));
+                })
+                .await("approach park corner", Configuration.AUTO_PARK_TIMEOUT_MS,
+                        () -> follower.pose().distance(parkCorner) <= 2)
+                .then("settle at park corner", () -> follower.hold(parkCorner))
+                .await("reach park corner", Configuration.AUTO_MOVE_TIMEOUT_MS, () -> atPose(parkCorner))
+                .then("turn toward loading zone", () ->
+                        follower.follow(line(follower.pose(), parkPose).constant(parkPose.heading())))
+                .await("approach park position", Configuration.AUTO_PARK_TIMEOUT_MS,
+                        () -> follower.pose().distance(parkPose) <= 2)
+                .then("settle in loading zone", () -> follower.hold(parkPose))
+                .await("reach park position", Configuration.AUTO_MOVE_TIMEOUT_MS, () -> atPose(parkPose));
     }
 
     @Override
@@ -148,10 +181,14 @@ public abstract class BaboAuto extends OpMode {
     }
 
     private boolean atShootingPose() {
+        return atPose(shootingPose);
+    }
+
+    private boolean atPose(Pose target) {
         Pose pose = follower.pose();
-        double headingError = Math.atan2(Math.sin(pose.heading() - shootingPose.heading()),
-                Math.cos(pose.heading() - shootingPose.heading()));
-        return pose.distance(shootingPose) <= Configuration.AUTO_POSITION_TOLERANCE_INCHES
+        double headingError = Math.atan2(Math.sin(pose.heading() - target.heading()),
+                Math.cos(pose.heading() - target.heading()));
+        return pose.distance(target) <= Configuration.AUTO_POSITION_TOLERANCE_INCHES
                 && Math.abs(headingError) <= Math.toRadians(Configuration.AUTO_HEADING_TOLERANCE_DEGREES)
                 && follower.velocity().linSpeed() <= 2;
     }
@@ -168,8 +205,7 @@ public abstract class BaboAuto extends OpMode {
                 : observation.imageAgeMillis(now) > HiveVisionConfig.solver.maxAgeMillis ? "stale observation"
                 : String.valueOf(observation.state);
         StringBuilder blockers = new StringBuilder();
-        // Arrival is already a completed sequence step; the follower holds that pose while shooting.
-        // Do not reset shot readiness for small odometry/velocity fluctuations during the hold.
+        // Arrival is already complete; the drivetrain is stopped throughout shooting.
         if (Configuration.AUTO_REQUIRE_HIVE_VISION && (observation == null || !observation.valid
                 || observation.imageAgeMillis(now) > HiveVisionConfig.solver.maxAgeMillis)) {
             blockers.append("vision: ").append(checkedVision).append("; ");
@@ -220,6 +256,8 @@ public abstract class BaboAuto extends OpMode {
         telemetry.addData("alliance", alliance);
         telemetry.addData("start pose (in, rad)", startPose);
         telemetry.addData("shooting pose (in, rad)", shootingPose);
+        telemetry.addData("park pose (in, rad)", parkPose);
+        telemetry.addData("park corner (in, rad)", parkCorner);
         telemetry.addData("pose (in, rad)", follower.pose());
         telemetry.addData("pollen feed pulses", shotsFed);
         // Preserve the last readiness measurements after stopping the motors on timeout.

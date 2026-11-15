@@ -52,6 +52,7 @@ public class GamepadBindings {
         if (gamepad1 != null) gamepad1.rumble(durationMillis);
     }
 
+
     public boolean extakePreset1520() {
         return ready() && gamepad2.a;
     }
@@ -81,11 +82,11 @@ public class GamepadBindings {
     }
 
     public boolean extakePollen() {
-        return ready() && gamepad1.a;
+        return ready() && (gamepad1.a || gamepad2.b);
     }
 
     public boolean extakeNectar() {
-        return ready() && gamepad1.b;
+        return ready() && (gamepad1.b || gamepad2.y);
     }
 
 }

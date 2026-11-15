@@ -27,19 +27,25 @@ public class Configuration {
     public static double AUTO_CENTER_FROM_ALLIANCE_WALL = 24 + 8;
     public static double AUTO_CENTER_FROM_STARTING_WALL = 8;
     public static double AUTO_MOVE_RIGHT_INCHES = 3;
-    public static double AUTO_SHOOT_VELOCITY = 1650;
-    // Vision steers the turret, but a missing frame must not prevent the four-shot sequence.
+    public static double AUTO_SHOOT_VELOCITY = 1560;
+    // Vision steers the turret, but a missing frame must not prevent the feed sequence.
     public static volatile boolean AUTO_REQUIRE_HIVE_VISION = false;
     public static double AUTO_VELOCITY_TOLERANCE = 40;
     public static double AUTO_TURRET_TOLERANCE_DEGREES = 2;
     public static double AUTO_POSITION_TOLERANCE_INCHES = 0.5;
     public static double AUTO_HEADING_TOLERANCE_DEGREES = 2;
     public static long AUTO_MOVE_TIMEOUT_MS = 4000;
+    // 8-inch chassis half-width plus 1 inch wall
+    // clearance; BLUE mirrors RED.
+    public static double AUTO_PARK_CENTER_FROM_ALLIANCE_WALL = 9;
+    public static double AUTO_PARK_CENTER_FROM_AUDIENCE_WALL = 40;
+    public static long AUTO_PARK_TIMEOUT_MS = 8000;
     public static long AUTO_READY_TIMEOUT_MS = 4000;
     public static long AUTO_READY_SETTLE_MS = 150;
-    // Four timed feed pulses; tune the duration to pass exactly one pollen on this mechanism.
-    public static long AUTO_FEED_MS = 150;
-    public static long AUTO_BETWEEN_SHOTS_MS = 400;
+    // Short intake bursts separated by time for the balls and shooter to settle.
+    public static int AUTO_FEED_PULSES = 8;
+    public static long AUTO_FEED_MS = 100;
+    public static long AUTO_BETWEEN_SHOTS_MS = 700;
 
     // Negative values load the hub's existing coefficients on the first init.
     public static volatile double EXTAKE_VELOCITY_KP = -1;

@@ -22,6 +22,11 @@ public final class FieldCoordinates {
                 pose.y() - inches * Math.cos(pose.heading()), pose.heading());
     }
 
+    /** Downfield first, then toward the side-wall loading zone; never cut diagonally to park. */
+    public static Pose parkCorner(Pose shootingPose, Pose parkPose) {
+        return new Pose(shootingPose.x(), parkPose.y(), parkPose.heading());
+    }
+
     /** Result: X = robot forward power, Y = robot right power (the manual drivetrain convention). */
     public static Vector2D driverToRobot(Alliance alliance, double heading, double forward, double right) {
         double driverHeading = alliance == Alliance.RED ? 0 : Math.PI;
