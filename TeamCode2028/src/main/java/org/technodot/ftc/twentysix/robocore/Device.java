@@ -10,10 +10,10 @@ public abstract class Device {
     protected GamepadBindings gamepad;
     protected Telemetry telemetry;
 
-    protected final Alliance alliance;
+    protected static Alliance alliance = Alliance.BLUE;
 
     public Device(Alliance alliance) {
-        this.alliance = alliance;
+        Device.alliance = alliance;
     }
 
     public void init(HardwareMap hardwareMap, GamepadBindings gamepad, Telemetry telemetry) {
