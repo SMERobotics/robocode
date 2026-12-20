@@ -1,0 +1,84 @@
+package org.technodot.ftc.twentysix;
+
+import com.qualcomm.hardware.lynx.LynxModule;
+import com.qualcomm.robotcore.eventloop.opmode.OpMode;
+import com.qualcomm.robotcore.eventloop.opmode.TeleOp;
+
+import org.technodot.ftc.twentysix.common.Alliance;
+import org.technodot.ftc.twentysix.robocore.Device;
+import org.technodot.ftc.twentysix.robocore.DeviceDrive;
+import org.technodot.ftc.twentysix.robocore.DeviceExtake;
+import org.technodot.ftc.twentysix.robocore.DeviceIntake;
+
+import java.util.Arrays;
+import java.util.List;
+import java.util.function.Consumer;
+
+@TeleOp(name="BaboOS", group="TechnoCode")
+public class BaboOS extends OpMode {
+
+    private List<Device> devices;
+
+    public static Alliance alliance = Alliance.BLUE;
+
+    List<LynxModule> lynxModules;
+
+    protected void config() {
+        alliance = Alliance.BLUE;
+    }
+
+    @Override
+    public void init() {
+        this.config();
+
+        lynxModules = hardwareMap.getAll(LynxModule.class);
+        lynxModules.forEach(l -> l.setBulkCachingMode(LynxModule.BulkCachingMode.MANUAL));
+
+        devices = Arrays.asList(new DeviceDrive(), new DeviceIntake(), new DeviceExtake());
+        devices.forEach((d) -> d.setup(hardwareMap, telemetry, alliance));
+
+        beginStage(Device::init);
+        pushTelemetry("initialized");
+    }
+
+    @Override
+    public void init_loop() {
+        beginStage(Device::init_loop);
+        pushTelemetry("initialized");
+    }
+
+    @Override
+    public void start() {
+        beginStage(Device::start);
+        pushTelemetry("starting");
+    }
+
+    @Override
+    public void loop() {
+        beginStage(Device::loop);
+
+        DeviceDrive.setRobotCentricDrive(-gamepad1.left_stick_y, gamepad1.left_stick_x, gamepad1.right_stick_x);
+        DeviceIntake.setIntakePower(gamepad1.left_trigger);
+        if (gamepad1.right_trigger > 0.75) DeviceIntake.setTransferOpen();
+        else DeviceIntake.setTransferClosed();
+        DeviceExtake.setExtakeVelocity(gamepad1.right_trigger * 1300);
+
+        pushTelemetry("running");
+    }
+
+    @Override
+    public void stop() {
+        beginStage(Device::stop);
+        pushTelemetry("stopped");
+    }
+
+    private void beginStage(Consumer<Device> deviceMethod) {
+        lynxModules.forEach(LynxModule::clearBulkCache);
+        devices.forEach(deviceMethod);
+    }
+
+    private void pushTelemetry(String status) {
+        telemetry.addData("status", status);
+        telemetry.update();
+    }
+}
