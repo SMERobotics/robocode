@@ -6,6 +6,7 @@ import org.technodot.ftc.twentysix.Configuration;
 
 import java.util.Arrays;
 import java.util.List;
+import java.util.function.Consumer;
 
 public class DeviceDrive extends Device {
 
@@ -24,7 +25,7 @@ public class DeviceDrive extends Device {
         motorFrontRight.setDirection(DcMotorEx.Direction.FORWARD);
         motorBackLeft.setDirection(DcMotorEx.Direction.FORWARD);
         motorBackRight.setDirection(DcMotorEx.Direction.REVERSE);
-        drivetrainMotors.forEach(m -> m.setZeroPowerBehavior(DcMotorEx.ZeroPowerBehavior.BRAKE));
+        forEachMotor(m -> m.setZeroPowerBehavior(DcMotorEx.ZeroPowerBehavior.BRAKE));
     }
 
     @Override
@@ -34,7 +35,7 @@ public class DeviceDrive extends Device {
 
     @Override
     public void start() {
-        drivetrainMotors.forEach(m -> m.setMode(DcMotorEx.RunMode.RUN_WITHOUT_ENCODER));
+        forEachMotor(m -> m.setMode(DcMotorEx.RunMode.RUN_WITHOUT_ENCODER));
     }
 
     @Override
@@ -44,7 +45,7 @@ public class DeviceDrive extends Device {
 
     @Override
     public void stop() {
-        drivetrainMotors.forEach(m -> m.setPower(0));
+        forEachMotor(m -> m.setPower(0));
     }
 
     public static void setRobotCentricDrive(double forward, double strafe, double rotate) {
@@ -61,5 +62,9 @@ public class DeviceDrive extends Device {
         motorFrontRight.setPower(fr / max * Configuration.DRIVE_SPEED_MULTIPLIER);
         motorBackLeft.setPower(bl / max * Configuration.DRIVE_SPEED_MULTIPLIER);
         motorBackRight.setPower(br / max * Configuration.DRIVE_SPEED_MULTIPLIER);
+    }
+
+    private static void forEachMotor(Consumer<DcMotorEx> action) {
+        drivetrainMotors.forEach(action);
     }
 }

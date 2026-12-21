@@ -9,6 +9,8 @@ import org.technodot.ftc.twentysix.robocore.Device;
 import org.technodot.ftc.twentysix.robocore.DeviceDrive;
 import org.technodot.ftc.twentysix.robocore.DeviceExtake;
 import org.technodot.ftc.twentysix.robocore.DeviceIntake;
+import org.technodot.ftc.twentysix.robocore.DeviceTransfer;
+import org.technodot.ftc.twentysix.robocore.DeviceTurret;
 
 import java.util.Arrays;
 import java.util.List;
@@ -36,7 +38,7 @@ public class BaboOS extends OpMode {
         lynxModules = hardwareMap.getAll(LynxModule.class);
         lynxModules.forEach(l -> l.setBulkCachingMode(LynxModule.BulkCachingMode.MANUAL));
 
-        devices = Arrays.asList(new DeviceDrive(), new DeviceIntake(), new DeviceExtake());
+        devices = Arrays.asList(new DeviceDrive(), new DeviceIntake(), new DeviceTransfer(), new DeviceExtake(), new DeviceTurret());
         devices.forEach((d) -> d.setup(hardwareMap, telemetry, alliance));
 
         beginStage(Device::init);
@@ -61,8 +63,8 @@ public class BaboOS extends OpMode {
 
         DeviceDrive.setRobotCentricDrive(-gamepad1.left_stick_y, gamepad1.left_stick_x, gamepad1.right_stick_x);
         DeviceIntake.setIntakePower(gamepad1.left_trigger);
-        if (gamepad1.right_trigger > 0.75) DeviceIntake.setTransferOpen();
-        else DeviceIntake.setTransferClosed();
+        if (gamepad1.right_trigger > 0.75) DeviceTransfer.setTransferOpen();
+        else DeviceTransfer.setTransferClosed();
         DeviceExtake.setExtakeVelocity(gamepad1.right_trigger * 1300);
 
         pushTelemetry("running");
