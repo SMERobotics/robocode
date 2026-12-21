@@ -23,6 +23,8 @@ public class BaboOS extends OpMode {
 
     List<LynxModule> lynxModules;
 
+    private double lastRuntime = 0;
+
     protected void config() {
         alliance = Alliance.BLUE;
     }
@@ -78,6 +80,10 @@ public class BaboOS extends OpMode {
     }
 
     private void pushTelemetry(String status) {
+        double currentRuntime = getRuntime();
+        telemetry.addData("t", currentRuntime - lastRuntime);
+        lastRuntime = currentRuntime;
+
         telemetry.addData("status", status);
         telemetry.update();
     }
