@@ -59,7 +59,13 @@ public class BaboOS extends OpMode {
 
     @Override
     public void loop() {
-        beginStage(Device::loop);
+        // moved the Device::loop calls to after the TeleOp logic.
+        // 1.
+        // Device::loop is meant for **executing** queued commands that require **PERSISTENT** code to run.
+        // Executing queued commands *the cycle after* is a terrible idea.
+        // 2.
+        // SENSORS SHOULD **NEVER** BE IN READ LOOPS FOR PERFORMANCE REASONS!!!
+        // FETCH DATA EACH CYCLE ONLY WHEN REQUIRED **OR ELSE**
 
         DeviceDrive.setRobotCentricDrive(-gamepad1.left_stick_y, gamepad1.left_stick_x, gamepad1.right_stick_x);
         DeviceIntake.setIntakePower(gamepad1.left_trigger);
@@ -67,6 +73,7 @@ public class BaboOS extends OpMode {
         else DeviceTransfer.setTransferClosed();
         DeviceExtake.setExtakeVelocity(gamepad1.right_trigger * 1300);
 
+        beginStage(Device::loop);
         pushTelemetry("running");
     }
 
