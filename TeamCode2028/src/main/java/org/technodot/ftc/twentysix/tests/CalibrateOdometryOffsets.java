@@ -47,8 +47,8 @@ import java.util.Locale;
  *       quantify the unobservable spin-center shift.</li>
  * </ul>
  */
-@TeleOp(name = "CalibrateEncoderOffsets", group = "TechnoCode")
-public class CalibrateEncoderOffsets extends LinearOpMode {
+@TeleOp(name = "CalibrateOdometryOffsets", group = "TechnoCode")
+public class CalibrateOdometryOffsets extends LinearOpMode {
 
     // =========================================================================
     // Hardware Configuration (matches robot wiring table)
