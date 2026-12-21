@@ -68,10 +68,10 @@ public class BaboOS extends OpMode {
         // FETCH DATA EACH CYCLE ONLY WHEN REQUIRED **OR ELSE**
 
         DeviceDrive.setRobotCentricDrive(-gamepad1.left_stick_y, gamepad1.left_stick_x, gamepad1.right_stick_x);
-        DeviceIntake.setIntakePower(gamepad1.left_trigger);
-        if (gamepad1.right_trigger > 0.75) DeviceTransfer.setTransferOpen();
-        else DeviceTransfer.setTransferClosed();
-        DeviceExtake.setExtakeVelocity(gamepad1.right_trigger * 1300);
+        DeviceIntake.setPower(gamepad1.left_trigger);
+        if (gamepad1.right_trigger > 0.75) DeviceTransfer.setOpen();
+        else DeviceTransfer.setClosed();
+        DeviceExtake.setVelocity(gamepad1.right_trigger * 1300);
 
         beginStage(Device::loop);
         pushTelemetry("running");
@@ -90,7 +90,7 @@ public class BaboOS extends OpMode {
 
     private void pushTelemetry(String status) {
         double currentRuntime = getRuntime();
-        telemetry.addData("t", currentRuntime - lastRuntime);
+        telemetry.addData("t", (currentRuntime - lastRuntime) * 1000);
         lastRuntime = currentRuntime;
 
         telemetry.addData("status", status);

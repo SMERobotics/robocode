@@ -35,7 +35,7 @@ public class DeviceExtake extends Device {
         motorExtake.setPower(0);
     }
 
-    public static void setExtakeVelocity(double velocity) {
+    public static void setVelocity(double velocity) {
         motorExtake.setVelocity(velocity);
     }
 }

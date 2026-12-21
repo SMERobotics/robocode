@@ -19,7 +19,7 @@ public class DeviceTransfer extends Device {
 
     @Override
     public void start() {
-        setTransferClosed();
+        setClosed();
     }
 
     @Override
@@ -30,11 +30,11 @@ public class DeviceTransfer extends Device {
     @Override
     public void stop() {}
 
-    public static void setTransferOpen() {
+    public static void setOpen() {
         transferPos = Configuration.INTAKE_TRANSFER_POSITION_OPEN;
     }
 
-    public static void setTransferClosed() {
+    public static void setClosed() {
         transferPos = Configuration.INTAKE_TRANSFER_POSITION_CLOSED;
     }
 }

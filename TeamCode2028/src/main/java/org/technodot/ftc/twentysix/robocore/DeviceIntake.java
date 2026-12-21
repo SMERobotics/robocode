@@ -36,10 +36,10 @@ public class DeviceIntake extends Device {
 
     @Override
     public void stop() {
-        forEachMotor(m -> m.setPower(0));
+        setPower(0.0);
     }
 
-    public static void setIntakePower(double power) {
+    public static void setPower(double power) {
         forEachMotor(m -> m.setPower(power));
     }
 
