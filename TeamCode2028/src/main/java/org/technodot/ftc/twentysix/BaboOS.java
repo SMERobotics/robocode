@@ -70,8 +70,8 @@ public class BaboOS extends OpMode {
 
         DeviceDrive.setRobotCentricDrive(-gamepad1.left_stick_y, gamepad1.left_stick_x, gamepad1.right_stick_x);
         DeviceIntake.setPower(gamepad1.left_trigger);
-        if (gamepad1.right_trigger > 0.75) DeviceTransfer.setOpen();
-        else DeviceTransfer.setClosed();
+        if (gamepad1.right_trigger > 0.75) DeviceTransfer.open();
+        else DeviceTransfer.close();
         DeviceExtake.setVelocity(gamepad1.right_trigger * 1300);
         if (gamepad1.a) DeviceIntake.setFlowerDown();
         if (gamepad1.b) DeviceIntake.setFlowerUp();
