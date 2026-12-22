@@ -27,13 +27,13 @@ public class Configuration {
     public static double TURRET_BARRIER_LIMIT_DEG = 265.0;
 
     // Identified plant constants (SI: Volts, rad, s) — populated from tightened-mesh calibration
-    public static double TURRET_KS_STATIC_CW_V = 0.6299;
-    public static double TURRET_KS_STATIC_CCW_V = 0.6403;
-    public static double TURRET_KS_KINETIC_CW_V = 0.4918;
-    public static double TURRET_KS_KINETIC_CCW_V = 0.4682;
-    public static double TURRET_KV_CW_V_PER_RAD_S = 1.0641;
-    public static double TURRET_KV_CCW_V_PER_RAD_S = 1.0606;
-    public static double TURRET_KA_V_PER_RAD_S2 = 0.03612;
+    public static double TURRET_KS_STATIC_CW_V = 0.6023;
+    public static double TURRET_KS_STATIC_CCW_V = 0.6234;
+    public static double TURRET_KS_KINETIC_CW_V = 0.3759;
+    public static double TURRET_KS_KINETIC_CCW_V = 0.4045;
+    public static double TURRET_KV_CW_V_PER_RAD_S = 1.0712;
+    public static double TURRET_KV_CCW_V_PER_RAD_S = 1.0569;
+    public static double TURRET_KA_V_PER_RAD_S2 = 0.03512;
 
     // Cubic wire-loom torque feedforward: V_wire(theta_rad) = c0 + c1*theta + c3*theta^3
     public static double TURRET_WIRE_C0_V = 0.0;
@@ -52,10 +52,10 @@ public class Configuration {
     // Closed-loop bandwidth, observer bandwidth, transport lead, braking headroom & collocated damping
     public static double TURRET_TRANSPORT_DELAY_SEC = 0.005;
     public static double TURRET_BRAKING_KAPPA = 0.84;
-    public static double TURRET_OMEGA_N_RAD_S = 24.0;
-    public static double TURRET_DAMPING_RATIO = 1.12;
-    public static double TURRET_OMEGA_O_RAD_S = 58.0;
-    public static double TURRET_COLLOCATED_BLEND = 0.14;
+    public static double TURRET_OMEGA_N_RAD_S = 20.7;
+    public static double TURRET_DAMPING_RATIO = 1.28;
+    public static double TURRET_OMEGA_O_RAD_S = 49.7;
+    public static double TURRET_COLLOCATED_BLEND = 0.135;
 
     /** Builds a {@link TurretController.Params} instance populated from the calibrated constants above. */
     public static TurretController.Params buildTurretParams() {

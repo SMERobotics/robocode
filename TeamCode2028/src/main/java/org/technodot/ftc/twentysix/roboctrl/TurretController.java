@@ -78,10 +78,10 @@ public class TurretController {
         public double stictionSmoothVelRadS = 0.35;
 
         // Passive BRAKE lock hysteresis
-        public double holdLockErrorDeg = 0.06;
-        public double holdUnlockErrorDeg = 0.14;
-        public double holdLockVelDegPerSec = 1.0;
-        public int holdLockDwellTicks = 4;
+        public double holdLockErrorDeg = 0.09;
+        public double holdUnlockErrorDeg = 0.20;
+        public double holdLockVelDegPerSec = 1.5;
+        public int holdLockDwellTicks = 3;
 
         // Multi-turn branch hysteresis & safety
         public double branchHysteresisSec = 0.025;
@@ -179,6 +179,7 @@ public class TurretController {
     // Operating mode & diagnostics
     private boolean holdLocked = false;
     private int holdDwellCount = 0;
+    private double prevErrSignRad = 0.0;
     private Mode mode = Mode.UNINITIALIZED;
     private double lastErrorDeg = 0.0;
     private double lastCommandedVoltage = 0.0;
@@ -225,6 +226,7 @@ public class TurretController {
         hasResolvedTarget = false;
         holdLocked = false;
         holdDwellCount = 0;
+        prevErrSignRad = 0.0;
         mode = Mode.UNINITIALIZED;
         lastErrorDeg = 0.0;
         lastCommandedVoltage = 0.0;
@@ -625,14 +627,21 @@ public class TurretController {
         distAccelHatRadS2 = distPred + (k3Scale * esoGainsScratch[2]) * innov;
 
         // Static-friction breakaway assist folded directly into the single ESO disturbance state
-        // (zero double-integrator lag!): activates ONLY when motionless near target (|v| < 4.5 deg/s,
-        // 0.08 deg < |e| < 3.5 deg) so static stiction breaks in ~150-200 ms instead of sitting flat.
+        // (zero double-integrator lag!). Gentle slope + zero-crossing bleed prevent stick-slip bounce
+        // when static friction (0.6 V) drops to kinetic friction (0.4 V) on breakaway.
         double absErrRad = Math.abs(errRad);
+        double vDistCur = kA * distAccelHatRadS2;
+        if (prevErrSignRad * errRad < 0.0 && Math.abs(vDistCur) < 1.1) {
+            // Bleed residual low-level stiction charge on target zero-crossing to prevent rebound
+            distAccelHatRadS2 *= 0.45;
+        }
+        prevErrSignRad = errRad;
+
         if (!holdLocked
-                && Math.abs(velHatRadS) < 0.08
-                && absErrRad > (0.08 * DEG_TO_RAD)
-                && absErrRad < (3.5 * DEG_TO_RAD)) {
-            double climbVoltsPerSec = clamp(2.5 * (errRad * RAD_TO_DEG), -1.8, 1.8);
+                && Math.abs(velHatRadS) < 0.05
+                && absErrRad > (0.12 * DEG_TO_RAD)
+                && absErrRad < (3.0 * DEG_TO_RAD)) {
+            double climbVoltsPerSec = clamp(1.2 * (errRad * RAD_TO_DEG), -0.9, 0.9);
             distAccelHatRadS2 += (climbVoltsPerSec / kA) * dt;
         }
 

@@ -729,7 +729,7 @@ public class CalibrateTurretController extends LinearOpMode {
         double bestStableWn = -1.0;
         double bestStableZeta = p.dampingRatio;
         double curWn = Range.clip(p.omegaN, minCandidateWn, maxCandidateWn);
-        double curZeta = Range.clip(p.dampingRatio, 1.0, 1.45);
+        double curZeta = Range.clip(p.dampingRatio, 1.0, 1.50);
 
         for (int iter = 0; iter < 5 && opModeIsActive(); iter++) {
             p.omegaN = curWn;
@@ -754,11 +754,11 @@ public class CalibrateTurretController extends LinearOpMode {
 
             // Three-way classification:
             //   1. Real chatter/limit-cycle (probeStd > 0.14 deg) -> lower wN
-            //   2. Smooth single overshoot with zero chatter (probeStd <= 0.14 && probeOs > 0.50)
+            //   2. Smooth single overshoot with zero chatter (probeStd <= 0.14 && probeOs > 0.40)
             //      -> increase dampingRatio (adds active kD braking without crushing Kp!)
             //   3. Crisp & stable -> record best and step wN upward to find max stable speed
             boolean chattering = (probeStd > 0.14);
-            boolean smoothOvershoot = (!chattering && probeOs > 0.50);
+            boolean smoothOvershoot = (!chattering && probeOs > 0.40);
 
             RobotLog.ii(TAG, String.format(Locale.US,
                     "Stage 4.5 iter %d: wN=%.1f z=%.2f wO=%.1f -> maxOS=%.2f, std=%.3f, rms=%.3f (%s)",
@@ -776,8 +776,8 @@ public class CalibrateTurretController extends LinearOpMode {
                 double nextWn = Math.min(maxCandidateWn, curWn * 1.15);
                 if (nextWn - curWn < 1.0) break;
                 curWn = nextWn;
-            } else if (smoothOvershoot && curZeta < 1.42) {
-                curZeta = Math.min(1.45, curZeta + 0.16);
+            } else if (smoothOvershoot && curZeta < 1.48) {
+                curZeta = Math.min(1.50, curZeta + 0.14);
             } else {
                 if (bestStableWn > 0.0) {
                     break; // Found upper stability edge
@@ -1846,7 +1846,7 @@ public class CalibrateTurretController extends LinearOpMode {
             double omegaNBound = Math.min(Math.min(omegaNDelay, omegaNEsoBound),
                     Math.min(omegaNNoise, omegaNBacklash));
             p.omegaN = clamp(omegaNBound, 12.0, 42.0);
-            p.dampingRatio = (qs.backlashDeg > 0.4) ? 1.12 : 1.0;
+            p.dampingRatio = (qs.backlashDeg > 0.4) ? 1.28 : 1.05;
 
             // ESO bandwidth: 2.4 * omegaN, bounded strictly by discrete observer stability
             p.omegaO = clamp(2.4 * p.omegaN, 32.0, Math.min(140.0, omegaOMaxDiscrete));
