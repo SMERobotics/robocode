@@ -692,10 +692,15 @@ public class CalibrateTurretController extends LinearOpMode {
         // 3A: 2.0 s stationary turret vibration & Goertzel spectrum capture (high-rate lean loop)
         List<TimeSample> stationarySamples = new ArrayList<>(800);
         ElapsedTime vibTimer = new ElapsedTime();
-        motorExtake.setVelocity(flywheelTargetTicksPerSec);
+        double lastFwRefresh = -1.0;
         motorTurret.setPower(0.0); // BRAKE mode
         while (opModeIsActive() && vibTimer.seconds() < 2.0) {
-            stationarySamples.add(readSampleAt(vibTimer.seconds(), 0.0));
+            double now = vibTimer.seconds();
+            if (now - lastFwRefresh >= 0.10) {
+                motorExtake.setVelocity(flywheelTargetTicksPerSec);
+                lastFwRefresh = now;
+            }
+            stationarySamples.add(readSampleAt(now, 0.0));
         }
 
         // 3B: High-speed bidirectional steps + plugging while flywheel runs at full RPM
@@ -715,8 +720,8 @@ public class CalibrateTurretController extends LinearOpMode {
         TurretController.Params p = res.params;
         double meanDt = Math.max(0.003, res.dynOff.meanDtSec);
         double omegaOMax = Math.min(140.0, 0.62 / meanDt);
-        double maxCandidateWn = Math.min(45.0, omegaOMax / 2.3);
-        double minCandidateWn = 12.0;
+        double maxCandidateWn = Math.min(42.0, omegaOMax / 2.3);
+        double minCandidateWn = 14.0;
 
         driveSlowlyToAngle(0.0, 85.0, "Stage 4.5: Centering for closed-loop auto-tune");
         waitUntilTurretStopped("Stage 4.5: Settling at 0 deg");
@@ -726,54 +731,58 @@ public class CalibrateTurretController extends LinearOpMode {
 
         for (int iter = 0; iter < 5 && opModeIsActive(); iter++) {
             p.omegaN = curWn;
-            p.omegaO = Range.clip(2.4 * curWn, 32.0, omegaOMax);
+            p.omegaO = Range.clip(2.4 * curWn, 36.0, omegaOMax);
 
             TurretController probeCtrl = new TurretController(p);
             probeCtrl.reset();
             DeviceEncoder.read();
 
-            // Bidirectional +/-45 deg stability & speed probe
+            // Bidirectional +/-45 deg stability & speed probe (1.25 s each so low-wN probes finish settling)
             StepVerifyMetric mCw = executeClosedLoopVerifyStep(
                     probeCtrl, 45.0,
-                    String.format(Locale.US, "AutoTune[%d] wN=%.1f (+45)", iter + 1, curWn), 1.0);
+                    String.format(Locale.US, "AutoTune[%d] wN=%.1f (+45)", iter + 1, curWn), 1.25);
             StepVerifyMetric mCcw = executeClosedLoopVerifyStep(
                     probeCtrl, 0.0,
-                    String.format(Locale.US, "AutoTune[%d] wN=%.1f (0)", iter + 1, curWn), 1.0);
+                    String.format(Locale.US, "AutoTune[%d] wN=%.1f (0)", iter + 1, curWn), 1.25);
 
             double probeOs = Math.max(mCw.overshootDeg, mCcw.overshootDeg);
+            double probeStd = Math.max(mCw.holdStdDeg, mCcw.holdStdDeg);
             double probeRms = Math.max(mCw.holdRmsDeg, mCcw.holdRmsDeg);
-            boolean stable = (probeRms <= 0.16 && probeOs <= 0.55);
+
+            // Critically: distinguish oscillation (high holdStdDeg or high overshoot) from sluggish
+            // static undershoot (low holdStdDeg with non-zero mean error). Never lower wN on undershoot!
+            boolean oscillating = (probeStd > 0.14 || probeOs > 0.65);
 
             RobotLog.ii(TAG, String.format(Locale.US,
-                    "Stage 4.5 iter %d: wN=%.1f wO=%.1f -> maxOS=%.2f deg, maxRms=%.3f deg (%s)",
-                    iter + 1, curWn, p.omegaO, probeOs, probeRms, stable ? "STABLE" : "UNSTABLE"));
+                    "Stage 4.5 iter %d: wN=%.1f wO=%.1f -> maxOS=%.2f deg, std=%.3f deg, rms=%.3f deg (%s)",
+                    iter + 1, curWn, p.omegaO, probeOs, probeStd, probeRms, oscillating ? "OSC/OS" : "STABLE"));
 
-            if (stable) {
+            if (!oscillating) {
                 bestStableWn = Math.max(bestStableWn, curWn);
                 if (curWn >= maxCandidateWn - 0.5) {
-                    break; // Already at discrete stability ceiling
+                    break; // Reached discrete ESO/Nyquist ceiling stably
                 }
                 double nextWn = Math.min(maxCandidateWn, curWn * 1.18);
                 if (nextWn - curWn < 1.0) break;
                 curWn = nextWn;
             } else {
                 if (bestStableWn > 0.0) {
-                    // Found upper stability edge; stop searching upward
+                    // Found upper stability boundary; stop searching upward
                     break;
                 }
                 if (curWn <= minCandidateWn + 0.5) {
                     break;
                 }
-                curWn = Math.max(minCandidateWn, curWn * 0.78);
+                curWn = Math.max(minCandidateWn, curWn * 0.80);
             }
         }
 
-        // Apply 8% safety backoff below highest proven-stable wN for match-day thermal/voltage margin
+        // Apply 6% safety backoff below highest proven-stable wN for match-day thermal/voltage margin
         double finalWn = (bestStableWn > 0.0)
-                ? Range.clip(bestStableWn * 0.92, minCandidateWn, maxCandidateWn)
+                ? Range.clip(bestStableWn * 0.94, minCandidateWn, maxCandidateWn)
                 : curWn;
         p.omegaN = finalWn;
-        p.omegaO = Range.clip(2.4 * finalWn, 32.0, omegaOMax);
+        p.omegaO = Range.clip(2.4 * finalWn, 36.0, omegaOMax);
         motorTurret.setPower(0.0);
     }
 
@@ -1071,8 +1080,8 @@ public class CalibrateTurretController extends LinearOpMode {
                         verify.allPassed ? "PASS" : "WARN",
                         verify.maxOvershootDeg, verify.maxHoldRmsDeg, verify.maxAbsPosDeg);
                 for (StepVerifyMetric m : verify.steps) {
-                    telemetry.addData(m.label, "t90=%.0fms tSet=%.0fms OS=%.2fd rms=%.3fd %s",
-                            m.riseTime10to90Ms, m.settleTime025Ms, m.overshootDeg, m.holdRmsDeg,
+                    telemetry.addData(m.label, "t90=%.0f tS=%.0f OS=%.2f rms=%.2f std=%.2f %s",
+                            m.riseTime10to90Ms, m.settleTime025Ms, m.overshootDeg, m.holdRmsDeg, m.holdStdDeg,
                             m.passed ? "OK" : "WARN");
                 }
             }
@@ -1256,13 +1265,16 @@ public class CalibrateTurretController extends LinearOpMode {
         final double settleTime025Ms;
         final double overshootDeg;
         final double holdRmsDeg;
+        final double holdMeanErrDeg;
+        final double holdStdDeg;
         final double minBusVoltage;
         final double maxAbsPosDeg;
         final boolean passed;
 
         StepVerifyMetric(String label, double startDeg, double targetWrappedDeg, double resolvedTargetDeg,
                          double riseTime10to90Ms, double settleTime025Ms, double overshootDeg,
-                         double holdRmsDeg, double minBusVoltage, double maxAbsPosDeg, boolean passed) {
+                         double holdRmsDeg, double holdMeanErrDeg, double holdStdDeg,
+                         double minBusVoltage, double maxAbsPosDeg, boolean passed) {
             this.label = label;
             this.startDeg = startDeg;
             this.targetWrappedDeg = targetWrappedDeg;
@@ -1271,6 +1283,8 @@ public class CalibrateTurretController extends LinearOpMode {
             this.settleTime025Ms = settleTime025Ms;
             this.overshootDeg = overshootDeg;
             this.holdRmsDeg = holdRmsDeg;
+            this.holdMeanErrDeg = holdMeanErrDeg;
+            this.holdStdDeg = holdStdDeg;
             this.minBusVoltage = minBusVoltage;
             this.maxAbsPosDeg = maxAbsPosDeg;
             this.passed = passed;
@@ -1890,23 +1904,29 @@ public class CalibrateTurretController extends LinearOpMode {
             double riseMs = (!Double.isNaN(t10) && !Double.isNaN(t90)) ? (t90 - t10) * 1000.0 : Double.NaN;
             double settleMs = lastOutsideSettle * 1000.0;
 
-            // Steady-state RMS over final 300 ms
+            // Steady-state RMS, mean static error, and oscillation std over final 350 ms
             double endT = trace.isEmpty() ? 0.0 : trace.get(trace.size() - 1)[0];
+            double errSum = 0.0;
             double sqSum = 0.0;
             int holdCnt = 0;
             for (double[] row : trace) {
-                if (row[0] >= endT - 0.30) {
+                if (row[0] >= endT - 0.35) {
                     double err = resolvedTargetDeg - row[1];
+                    errSum += err;
                     sqSum += err * err;
                     holdCnt++;
                 }
             }
             double holdRms = holdCnt > 0 ? Math.sqrt(sqSum / holdCnt) : Double.NaN;
+            double holdMean = holdCnt > 0 ? (errSum / holdCnt) : Double.NaN;
+            double holdVar = holdCnt > 0 ? Math.max(0.0, (sqSum / holdCnt) - holdMean * holdMean) : Double.NaN;
+            double holdStd = holdCnt > 0 ? Math.sqrt(holdVar) : Double.NaN;
             boolean passed = maxOvershoot < 0.8 && holdRms < 0.25 && maxAbsPosDeg < 265.0;
 
             return new StepVerifyMetric(
                     label, startDeg, targetWrappedDeg, resolvedTargetDeg,
-                    riseMs, settleMs, maxOvershoot, holdRms, minBusVoltage, maxAbsPosDeg, passed
+                    riseMs, settleMs, maxOvershoot, holdRms, holdMean, holdStd,
+                    minBusVoltage, maxAbsPosDeg, passed
             );
         }
 

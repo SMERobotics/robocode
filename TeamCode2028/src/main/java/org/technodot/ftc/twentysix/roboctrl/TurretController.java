@@ -601,10 +601,14 @@ public class TurretController {
                 + wireTorqueVolts(thetaHatRad);
         double uAccel = (vDelayed - vKnown) / kA;
 
-        // Prediction x_{k|k-1} = Phi * x_{k-1|k-1} + Gamma * u_{k-1}
+        // Prediction x_{k|k-1} = Phi * x_{k-1|k-1} + Gamma * u_{k-1}.
+        // During slews (|v| > 0.45 rad/s), gently bleed the disturbance state so transient
+        // kinetic-friction / backlash mismatch never carries over as a phantom shove at arrival.
+        // When settling/holding (|v| <= 0.45 rad/s), leak = 1.0 (full exact DC disturbance rejection).
         double thetaPred = thetaHatRad + q1 * velHatRadS - q2 * distAccelHatRadS2 + q2 * uAccel;
         double velPred = e * velHatRadS - q1 * distAccelHatRadS2 + q1 * uAccel;
-        double distPred = distAccelHatRadS2;
+        double distLeak = (Math.abs(velHatRadS) > 0.45) ? Math.exp(-dt / 0.08) : 1.0;
+        double distPred = distAccelHatRadS2 * distLeak;
 
         // Exact discrete observer gains placing all 3 eigenvalues of (I - K*C)*Phi at p = exp(-omegaO*dt)
         computeExactDiscreteEsoGains(dt, alpha, params.omegaO, esoGainsScratch);
