@@ -9,7 +9,7 @@ public class DeviceExtake extends Device {
     @Override
     public void init() {
         motorExtake = h.get(DcMotorEx.class, "motorExtake");
-        motorExtake.setDirection(DcMotorEx.Direction.FORWARD);
+        motorExtake.setDirection(DcMotorEx.Direction.REVERSE);
         motorExtake.setZeroPowerBehavior(DcMotorEx.ZeroPowerBehavior.FLOAT);
 
         motorExtake.setVelocityPIDFCoefficients(3, 0.2, 0.05, 13);
