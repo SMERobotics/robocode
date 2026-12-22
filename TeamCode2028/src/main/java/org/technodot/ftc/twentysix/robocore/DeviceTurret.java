@@ -20,7 +20,14 @@ public class DeviceTurret extends Device {
     public void start() {}
 
     @Override
-    public void loop() {}
+    public void loop() {
+        DeviceEncoder.read();
+
+        t.addData("t_pos", DeviceEncoder.getPosition());
+        t.addData("t_vel", DeviceEncoder.getVelocity());
+        t.addData("t_err", DeviceEncoder.getSyncError());
+        t.addData("t_chk", DeviceEncoder.isHealthy());
+    }
 
     @Override
     public void stop() {

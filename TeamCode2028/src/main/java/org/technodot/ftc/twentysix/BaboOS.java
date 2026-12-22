@@ -7,6 +7,7 @@ import com.qualcomm.robotcore.eventloop.opmode.TeleOp;
 import org.technodot.ftc.twentysix.common.Alliance;
 import org.technodot.ftc.twentysix.robocore.Device;
 import org.technodot.ftc.twentysix.robocore.DeviceDrive;
+import org.technodot.ftc.twentysix.robocore.DeviceEncoder;
 import org.technodot.ftc.twentysix.robocore.DeviceExtake;
 import org.technodot.ftc.twentysix.robocore.DeviceIntake;
 import org.technodot.ftc.twentysix.robocore.DeviceTransfer;
@@ -38,7 +39,7 @@ public class BaboOS extends OpMode {
         lynxModules = hardwareMap.getAll(LynxModule.class);
         lynxModules.forEach(l -> l.setBulkCachingMode(LynxModule.BulkCachingMode.MANUAL));
 
-        devices = Arrays.asList(new DeviceDrive(), new DeviceIntake(), new DeviceTransfer(), new DeviceExtake(), new DeviceTurret());
+        devices = Arrays.asList(new DeviceDrive(), new DeviceIntake(), new DeviceTransfer(), new DeviceExtake(), new DeviceTurret(), new DeviceEncoder());
         devices.forEach((d) -> d.setup(hardwareMap, telemetry, alliance));
 
         beginStage(Device::init);
@@ -72,6 +73,8 @@ public class BaboOS extends OpMode {
         if (gamepad1.right_trigger > 0.75) DeviceTransfer.setOpen();
         else DeviceTransfer.setClosed();
         DeviceExtake.setVelocity(gamepad1.right_trigger * 1300);
+        if (gamepad1.a) DeviceIntake.setFlowerDown();
+        if (gamepad1.b) DeviceIntake.setFlowerUp();
 
         beginStage(Device::loop);
         pushTelemetry("running");
