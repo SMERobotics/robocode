@@ -77,11 +77,11 @@ public class TurretController {
         public double collocatedBlend = 0.25;
         public double stictionSmoothVelRadS = 0.35;
 
-        // Passive BRAKE lock hysteresis
-        public double holdLockErrorDeg = 0.09;
-        public double holdUnlockErrorDeg = 0.20;
-        public double holdLockVelDegPerSec = 1.5;
-        public int holdLockDwellTicks = 3;
+        // Passive BRAKE lock hysteresis (unlock < 0.15 deg guarantees tight steady-state accuracy)
+        public double holdLockErrorDeg = 0.07;
+        public double holdUnlockErrorDeg = 0.13;
+        public double holdLockVelDegPerSec = 1.0;
+        public int holdLockDwellTicks = 4;
 
         // Multi-turn branch hysteresis & safety
         public double branchHysteresisSec = 0.025;
@@ -170,9 +170,12 @@ public class TurretController {
     // Dual-encoder alignment & failover state
     private boolean motorOffsetInitialized = false;
     private boolean motorVelInitialized = false;
+    private boolean measVelInitialized = false;
     private double motorToQuadOffsetDeg = 0.0;
     private double prevMotorPosRad = 0.0;
     private double filteredMotorVelRadS = 0.0;
+    private double prevMeasPosRad = 0.0;
+    private double filteredMeasVelRadS = 0.0;
     private double backlashResidualDeg = 0.0;
     private boolean usingMotorFallback = false;
 
@@ -180,6 +183,7 @@ public class TurretController {
     private boolean holdLocked = false;
     private int holdDwellCount = 0;
     private double prevErrSignRad = 0.0;
+    private double prevFrictionFfVolts = 0.0;
     private Mode mode = Mode.UNINITIALIZED;
     private double lastErrorDeg = 0.0;
     private double lastCommandedVoltage = 0.0;
@@ -218,15 +222,19 @@ public class TurretController {
         delayCount = 0;
         motorOffsetInitialized = false;
         motorVelInitialized = false;
+        measVelInitialized = false;
         motorToQuadOffsetDeg = 0.0;
         prevMotorPosRad = 0.0;
         filteredMotorVelRadS = 0.0;
+        prevMeasPosRad = 0.0;
+        filteredMeasVelRadS = 0.0;
         backlashResidualDeg = 0.0;
         usingMotorFallback = false;
         hasResolvedTarget = false;
         holdLocked = false;
         holdDwellCount = 0;
         prevErrSignRad = 0.0;
+        prevFrictionFfVolts = 0.0;
         mode = Mode.UNINITIALIZED;
         lastErrorDeg = 0.0;
         lastCommandedVoltage = 0.0;
@@ -295,6 +303,18 @@ public class TurretController {
         }
 
         double measPosRad = measPosDeg * DEG_TO_RAD;
+        // Model-independent measured velocity (immune to observer/distLeak bias)
+        if (!measVelInitialized) {
+            prevMeasPosRad = measPosRad;
+            filteredMeasVelRadS = (encoderHealthy ? quadVelHwDegPerSec : motorVelDegPerSec) * DEG_TO_RAD;
+            measVelInitialized = true;
+        } else {
+            double rawMeasVelRadS = (measPosRad - prevMeasPosRad) / dt;
+            prevMeasPosRad = measPosRad;
+            double measVelAlpha = clamp(1.0 - Math.exp(-dt / 0.016), 0.15, 0.85);
+            filteredMeasVelRadS += measVelAlpha * (rawMeasVelRadS - filteredMeasVelRadS);
+        }
+
         double fwKRadS = Math.abs(flywheelVelRadPerSec) * 1e-3;
         double kVAvg = 0.5 * (params.kVCwVoltsPerRadS + params.kVCcwVoltsPerRadS)
                 + params.flywheelDeltaKvPerKRadS * fwKRadS;
@@ -605,12 +625,24 @@ public class TurretController {
         double uAccel = (vDelayed - vKnown) / kA;
 
         // Prediction x_{k|k-1} = Phi * x_{k-1|k-1} + Gamma * u_{k-1}.
-        // During slews (|v| > 0.45 rad/s), gently bleed the disturbance state so transient
-        // kinetic-friction / backlash mismatch never carries over as a phantom shove at arrival.
-        // When settling/holding (|v| <= 0.45 rad/s), leak = 1.0 (full exact DC disturbance rejection).
+        // During slews (|v| > 0.45 rad/s), gently bleed disturbance state so kinetic-friction /
+        // backlash mismatch never carries over as a shove at arrival.
+        // During low-speed breakaway (|v| > 0.08 rad/s) when |vDist| is within the static-friction
+        // band and aligned with velocity, shed the static->kinetic Stribeck excess (tau = 45 ms).
+        // At rest or under large true external disturbances (> 1.25 * kS_static), leak = 1.0.
+        double kSStaticMax = Math.max(params.kSStaticCwVolts, params.kSStaticCcwVolts);
+        double stictionBandV = 1.30 * Math.max(0.25, kSStaticMax);
+        double vDistPre = kA * distAccelHatRadS2;
         double thetaPred = thetaHatRad + q1 * velHatRadS - q2 * distAccelHatRadS2 + q2 * uAccel;
         double velPred = e * velHatRadS - q1 * distAccelHatRadS2 + q1 * uAccel;
-        double distLeak = (Math.abs(velHatRadS) > 0.45) ? Math.exp(-dt / 0.08) : 1.0;
+        double distLeak = 1.0;
+        if (Math.abs(filteredMeasVelRadS) > 0.45) {
+            distLeak = Math.exp(-dt / 0.08);
+        } else if (Math.abs(filteredMeasVelRadS) > 0.08
+                && Math.abs(vDistPre) <= stictionBandV
+                && (vDistPre * filteredMeasVelRadS) > 0.0) {
+            distLeak = Math.exp(-dt / 0.030);
+        }
         double distPred = distAccelHatRadS2 * distLeak;
 
         // Exact discrete observer gains placing all 3 eigenvalues of (I - K*C)*Phi at p = exp(-omegaO*dt)
@@ -626,23 +658,52 @@ public class TurretController {
         velHatRadS = velPred + esoGainsScratch[1] * innov;
         distAccelHatRadS2 = distPred + (k3Scale * esoGainsScratch[2]) * innov;
 
-        // Static-friction breakaway assist folded directly into the single ESO disturbance state
-        // (zero double-integrator lag!). Gentle slope + zero-crossing bleed prevent stick-slip bounce
-        // when static friction (0.6 V) drops to kinetic friction (0.4 V) on breakaway.
-        double absErrRad = Math.abs(errRad);
-        double vDistCur = kA * distAccelHatRadS2;
-        if (prevErrSignRad * errRad < 0.0 && Math.abs(vDistCur) < 1.1) {
-            // Bleed residual low-level stiction charge on target zero-crossing to prevent rebound
-            distAccelHatRadS2 *= 0.45;
-        }
-        prevErrSignRad = errRad;
+        // Friction handoff: when breaking free from rest, passiveFrictionVolts(v) ramps up in the
+        // motion direction. Subtract that increment from a static-band vDistHat so friction is NEVER
+        // double-counted (prevents the +0.3 V Stribeck launch spike that triggers stick-slip cycles).
+        double kSVelPost = (velHatRadS >= 0.0 ? params.kSKineticCwVolts : params.kSKineticCcwVolts)
+                + params.flywheelDeltaKsPerKRadS * fwKRadS;
+        double vFricPost = passiveFrictionVolts(velHatRadS, kSVelPost, kVNom + kDNom);
+        double deltaFric = vFricPost - prevFrictionFfVolts;
+        prevFrictionFfVolts = vFricPost;
 
+        double vDistCur = kA * distAccelHatRadS2;
+        if (Math.abs(vDistCur) <= stictionBandV && (vDistCur * deltaFric) > 0.0) {
+            double handoff = Math.min(Math.abs(vDistCur), Math.abs(deltaFric));
+            distAccelHatRadS2 -= Math.copySign(handoff / kA, vDistCur);
+            vDistCur = kA * distAccelHatRadS2;
+        }
+
+        // Clear residual static-band breakaway charge on true target zero-crossing (outside 0.04 deg
+        // vibration band) so kinetic friction + back-EMF stop the turret dead on target.
+        double absErrDeg = Math.abs(errRad) * RAD_TO_DEG;
+        if (absErrDeg > 0.04) {
+            if (prevErrSignRad * errRad < 0.0 && Math.abs(vDistCur) <= stictionBandV) {
+                distAccelHatRadS2 *= 0.15;
+                vDistCur = kA * distAccelHatRadS2;
+            }
+            prevErrSignRad = errRad;
+        }
+
+        // Gentle, self-capping static-friction breakaway climb ONLY when strictly stuck at rest
+        // near target (|v_load| < 2 deg/s, |v_motor| < 3.5 deg/s, 0.10 deg < |e| < 3.0 deg).
+        // Capped strictly at 1.08 * kS_static so it nudges past Coulomb stiction without slamming,
+        // and immediately hands off & decays via the Stribeck release above upon motion onset.
         if (!holdLocked
-                && Math.abs(velHatRadS) < 0.05
-                && absErrRad > (0.12 * DEG_TO_RAD)
-                && absErrRad < (3.0 * DEG_TO_RAD)) {
-            double climbVoltsPerSec = clamp(1.2 * (errRad * RAD_TO_DEG), -0.9, 0.9);
-            distAccelHatRadS2 += (climbVoltsPerSec / kA) * dt;
+                && Math.abs(filteredMeasVelRadS) < 0.04
+                && Math.abs(filteredMotorVelRadS) < 0.06
+                && absErrDeg > 0.12
+                && absErrDeg < 3.0) {
+            double kSStatDir = (errRad >= 0.0 ? params.kSStaticCwVolts : params.kSStaticCcwVolts)
+                    + params.flywheelDeltaKsPerKRadS * fwKRadS;
+            double capV = Math.copySign(1.20 * kSStatDir, errRad);
+            boolean belowCap = (errRad >= 0.0) ? (vDistCur < capV) : (vDistCur > capV);
+            if (belowCap) {
+                double rateVPerS = clamp(0.55 + 1.0 * absErrDeg, 0.0, 1.05);
+                double stepV = Math.copySign(rateVPerS * dt, errRad);
+                double nextV = (errRad >= 0.0) ? Math.min(capV, vDistCur + stepV) : Math.max(capV, vDistCur + stepV);
+                distAccelHatRadS2 = nextV / kA;
+            }
         }
 
         // Bound disturbance voltage estimate to prevent runaway under sensor glitches

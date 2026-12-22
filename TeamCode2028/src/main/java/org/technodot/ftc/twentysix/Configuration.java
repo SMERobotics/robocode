@@ -50,11 +50,11 @@ public class Configuration {
     public static double TURRET_DCM_LOW_DUTY_BOOST_V = 0.0;
 
     // Closed-loop bandwidth, observer bandwidth, transport lead, braking headroom & collocated damping
-    public static double TURRET_TRANSPORT_DELAY_SEC = 0.005;
+    public static double TURRET_TRANSPORT_DELAY_SEC = 0.008;
     public static double TURRET_BRAKING_KAPPA = 0.84;
-    public static double TURRET_OMEGA_N_RAD_S = 20.7;
-    public static double TURRET_DAMPING_RATIO = 1.28;
-    public static double TURRET_OMEGA_O_RAD_S = 49.7;
+    public static double TURRET_OMEGA_N_RAD_S = 21.0;
+    public static double TURRET_DAMPING_RATIO = 1.08;
+    public static double TURRET_OMEGA_O_RAD_S = 50.0;
     public static double TURRET_COLLOCATED_BLEND = 0.135;
 
     /** Builds a {@link TurretController.Params} instance populated from the calibrated constants above. */

@@ -721,7 +721,7 @@ public class CalibrateTurretController extends LinearOpMode {
         double meanDt = Math.max(0.003, res.dynOff.meanDtSec);
         double omegaOMax = Math.min(140.0, 0.62 / meanDt);
         double maxCandidateWn = Math.min(42.0, omegaOMax / 2.3);
-        double minCandidateWn = 14.0;
+        double minCandidateWn = 16.0;
 
         driveSlowlyToAngle(0.0, 85.0, "Stage 4.5: Centering for closed-loop auto-tune");
         waitUntilTurretStopped("Stage 4.5: Settling at 0 deg");
@@ -729,7 +729,7 @@ public class CalibrateTurretController extends LinearOpMode {
         double bestStableWn = -1.0;
         double bestStableZeta = p.dampingRatio;
         double curWn = Range.clip(p.omegaN, minCandidateWn, maxCandidateWn);
-        double curZeta = Range.clip(p.dampingRatio, 1.0, 1.50);
+        double curZeta = Range.clip(p.dampingRatio, 1.0, 1.22);
 
         for (int iter = 0; iter < 5 && opModeIsActive(); iter++) {
             p.omegaN = curWn;
@@ -758,7 +758,7 @@ public class CalibrateTurretController extends LinearOpMode {
             //      -> increase dampingRatio (adds active kD braking without crushing Kp!)
             //   3. Crisp & stable -> record best and step wN upward to find max stable speed
             boolean chattering = (probeStd > 0.14);
-            boolean smoothOvershoot = (!chattering && probeOs > 0.40);
+            boolean smoothOvershoot = (!chattering && probeOs > 0.45);
 
             RobotLog.ii(TAG, String.format(Locale.US,
                     "Stage 4.5 iter %d: wN=%.1f z=%.2f wO=%.1f -> maxOS=%.2f, std=%.3f, rms=%.3f (%s)",
@@ -776,8 +776,8 @@ public class CalibrateTurretController extends LinearOpMode {
                 double nextWn = Math.min(maxCandidateWn, curWn * 1.15);
                 if (nextWn - curWn < 1.0) break;
                 curWn = nextWn;
-            } else if (smoothOvershoot && curZeta < 1.48) {
-                curZeta = Math.min(1.50, curZeta + 0.14);
+            } else if (smoothOvershoot && curZeta < 1.20) {
+                curZeta = Math.min(1.22, curZeta + 0.08);
             } else {
                 if (bestStableWn > 0.0) {
                     break; // Found upper stability edge
@@ -1808,7 +1808,8 @@ public class CalibrateTurretController extends LinearOpMode {
             p.armatureResistanceOhms = NOMINAL_ARMATURE_OHM;
             p.dcmLowDutyBoostVolts = dynOff.dcmLowDutyBoostVolts;
             p.nominalVoltage = clamp(restVoltage, 11.0, 13.5);
-            p.transportDelaySec = clamp(dynOff.transportDelaySec, 0.0, 0.020);
+            // Include ZOH half-step phase lag in Smith lead so braking fires cleanly on time
+            p.transportDelaySec = clamp(0.80 * dynOff.tauEffSec, 0.003, 0.015);
 
             // Plugging current cap based on worst observed battery voltage sag
             double worstSag = fw.enabled ? Math.max(dynOff.pluggingSagVolts, fw.combinedSagVolts) : dynOff.pluggingSagVolts;
@@ -1845,8 +1846,8 @@ public class CalibrateTurretController extends LinearOpMode {
 
             double omegaNBound = Math.min(Math.min(omegaNDelay, omegaNEsoBound),
                     Math.min(omegaNNoise, omegaNBacklash));
-            p.omegaN = clamp(omegaNBound, 12.0, 42.0);
-            p.dampingRatio = (qs.backlashDeg > 0.4) ? 1.28 : 1.05;
+            p.omegaN = clamp(omegaNBound, 16.0, 42.0);
+            p.dampingRatio = (qs.backlashDeg > 0.4) ? 1.08 : 1.0;
 
             // ESO bandwidth: 2.4 * omegaN, bounded strictly by discrete observer stability
             p.omegaO = clamp(2.4 * p.omegaN, 32.0, Math.min(140.0, omegaOMaxDiscrete));
