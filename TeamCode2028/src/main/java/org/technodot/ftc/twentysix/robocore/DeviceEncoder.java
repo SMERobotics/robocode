@@ -29,6 +29,8 @@ public class DeviceEncoder extends Device {
     private static final double TURRET_VEL_SCALE = TURRET_DEG_PER_TICK * (1000.0 / Q_VEL_MS);
     private static final double PWM_LAG_SEC = 0.001; // 1 kHz PWM capture period
     private static final double MAX_SYNC_ERR_DEG = 5.0;
+    private static final double MAX_PLAUSIBLE_SPEED_DEG_S = 1200.0; // ~1.8x physical free speed
+    private static final double MAX_STEP_JUMP_MARGIN_DEG = 10.0;
 
     private static OctoQuad octoquad;
     private static final OctoQuad.EncoderDataBlock data = new OctoQuad.EncoderDataBlock();
@@ -50,6 +52,8 @@ public class DeviceEncoder extends Device {
     private static double velocityDegPerSec = 0.0;
     private static double syncErrorDeg = Double.NaN;
     private static boolean absValid = false;
+    private static boolean hasPrevPosition = false;
+    private static boolean spikeDetected = false;
     private static int rawQuadTicks = 0;
     private static int rawAbsPulseUs = 0;
 
@@ -62,6 +66,8 @@ public class DeviceEncoder extends Device {
         connected = (octoquad.getChipId() == OctoQuad.OCTOQUAD_CHIP_ID);
         lastReadNs = 0L;
         dt = 0.0;
+        hasPrevPosition = false;
+        spikeDetected = false;
 
         if (!connected) return;
 
@@ -185,9 +191,10 @@ public class DeviceEncoder extends Device {
         return connected;
     }
 
-    /** True if the OctoQuad is connected, seeded, and Quad agrees with ABS (when ABS is valid). */
+    /** True if the OctoQuad is connected, seeded, glitch-free, and Quad agrees with ABS (when valid). */
     public static boolean isHealthy() {
-        return connected && seeded && (!absValid || Math.abs(syncErrorDeg) < MAX_SYNC_ERR_DEG);
+        return connected && seeded && !spikeDetected
+                && (!absValid || Math.abs(syncErrorDeg) < MAX_SYNC_ERR_DEG);
     }
 
     public static boolean isSeeded() {
@@ -201,6 +208,8 @@ public class DeviceEncoder extends Device {
     /** Forces a fresh multi-sample ABS seed (only call when turret is stationary inside (-90, +90) deg). */
     public static void reseed() {
         seeded = false;
+        hasPrevPosition = false;
+        spikeDetected = false;
         resetSeedAccumulator();
         seedEncoder();
     }
@@ -211,7 +220,9 @@ public class DeviceEncoder extends Device {
                 || octoquad.getSingleEncoderDirection(Q) != OctoQuad.EncoderDirection.REVERSE
                 || octoquad.getSingleVelocitySampleInterval(Q) != Q_VEL_MS
                 || octoquad.getSingleChannelPulseWidthTracksWrap(A)
-                || octoquad.getSingleVelocitySampleInterval(A) != A_VEL_MS;
+                || octoquad.getSingleVelocitySampleInterval(A) != A_VEL_MS
+                || octoquad.getI2cRecoveryMode()
+                        != OctoQuad.I2cRecoveryMode.MODE_2_M1_PLUS_SCL_IDLE_ONESHOT_TGL;
 
         if (!needsConfig) {
             OctoQuad.ChannelPulseWidthParams pw = octoquad.getSingleChannelPulseWidthParams(A);
@@ -228,6 +239,7 @@ public class DeviceEncoder extends Device {
             octoquad.setSingleChannelPulseWidthParams(A, new OctoQuad.ChannelPulseWidthParams(4, 998));
             octoquad.setSingleChannelPulseWidthTracksWrap(A, false);
             octoquad.setSingleVelocitySampleInterval(A, A_VEL_MS);
+            octoquad.setI2cRecoveryMode(OctoQuad.I2cRecoveryMode.MODE_2_M1_PLUS_SCL_IDLE_ONESHOT_TGL);
 
             octoquad.saveParametersToFlash();
         }
@@ -300,7 +312,20 @@ public class DeviceEncoder extends Device {
             return;
         }
 
-        positionDeg = seedTurretDeg + (rawQuadTicks - seedQuadTicks) * TURRET_DEG_PER_TICK;
+        double candidatePosDeg = seedTurretDeg + (rawQuadTicks - seedQuadTicks) * TURRET_DEG_PER_TICK;
+
+        // Reject physically impossible single-tick I2C corruption jumps (triggers clean motor failover)
+        if (hasPrevPosition && dt > 0.0 && dt < 0.25) {
+            double maxPlausibleJump = MAX_PLAUSIBLE_SPEED_DEG_S * dt + MAX_STEP_JUMP_MARGIN_DEG;
+            if (Math.abs(candidatePosDeg - positionDeg) > maxPlausibleJump) {
+                spikeDetected = true;
+                syncErrorDeg = Double.NaN;
+                return;
+            }
+        }
+        spikeDetected = false;
+        positionDeg = candidatePosDeg;
+        hasPrevPosition = true;
 
         if (absValid) {
             // Account for ~1 ms PWM capture period lag during high-speed slews

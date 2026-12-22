@@ -525,7 +525,9 @@ public class CalibrateTurretController extends LinearOpMode {
                 prefix + ": Active plugging CCW -> CW", flywheelActive, fwTargetTicksS));
         waitUntilTurretStopped(prefix + ": Post-plugging settle");
 
-        return CalibrationMath.fitDynamicModel(qs, stepTraces, plugTraces, restBatteryVoltage, NOMINAL_ARMATURE_OHM);
+        return CalibrationMath.fitDynamicModel(
+                qs, stepTraces, plugTraces, restBatteryVoltage, NOMINAL_ARMATURE_OHM, motorEncoderAvailable
+        );
     }
 
     private List<TimeSample> executeOpenLoopStep(
@@ -1394,7 +1396,20 @@ public class CalibrateTurretController extends LinearOpMode {
                 double restVoltage,
                 double nominalArmatureOhm
         ) {
-            // 1. Collect loop timing statistics & step-onset deadtime
+            return fitDynamicModel(qs, stepTraces, plugTraces, restVoltage, nominalArmatureOhm, true);
+        }
+
+        static DynamicFitResult fitDynamicModel(
+                QuasiStaticResult qs,
+                List<List<TimeSample>> stepTraces,
+                List<List<TimeSample>> plugTraces,
+                double restVoltage,
+                double nominalArmatureOhm,
+                boolean useMotorEncForDeadtime
+        ) {
+            // 1. Collect loop timing statistics & step-onset electronic deadtime.
+            // Prefer collocated motorPosDeg for onset latency so gear backlash traversal (~10-15 ms)
+            // is NEVER mistaken for electronic transport delay!
             List<Double> dts = new ArrayList<>();
             List<Double> onsetDelays = new ArrayList<>();
             for (List<TimeSample> tr : stepTraces) {
@@ -1402,14 +1417,14 @@ public class CalibrateTurretController extends LinearOpMode {
                     double dt = tr.get(i).tSec - tr.get(i - 1).tSec;
                     if (dt > 0.0002 && dt < 0.1) dts.add(dt);
                 }
-                double onset = estimateStepOnsetLatency(tr);
+                double onset = estimateStepOnsetLatency(tr, useMotorEncForDeadtime);
                 if (Double.isFinite(onset)) onsetDelays.add(onset);
             }
 
             double meanDt = dts.isEmpty() ? 0.005 : mean(dts);
             double p99Dt = dts.isEmpty() ? 0.010 : percentile(dts, 0.99);
-            double rawTransportDelay = onsetDelays.isEmpty() ? 0.004 : median(onsetDelays);
-            double tauEff = clamp(rawTransportDelay + 0.5 * meanDt, 0.0025, 0.040);
+            double rawTransportDelay = onsetDelays.isEmpty() ? 0.004 : clamp(median(onsetDelays), 0.0, 0.015);
+            double tauEff = clamp(rawTransportDelay + 0.5 * meanDt, 0.0025, 0.030);
 
             // 2. Build integral-form regression rows across all constant-sign active windows
             //    int(V - V_wire) dt = kA*dv + kV+*dTheta+ + kV-*dTheta- + kS+*dt+ + kS-*dt-
@@ -1429,15 +1444,15 @@ public class CalibrateTurretController extends LinearOpMode {
                 int n = tr.size();
                 int idx = 2;
                 while (idx < n - 3) {
-                    if (Math.abs(tr.get(idx).powerCmd) < 0.05 || Math.abs(vRadS[idx]) < 0.25) {
+                    if (Math.abs(tr.get(idx).powerCmd) < 0.05 || Math.abs(vRadS[idx]) < 0.80) {
                         idx++;
                         continue;
                     }
                     int velSign = vRadS[idx] >= 0.0 ? +1 : -1;
                     int segStart = idx;
-                    // Skip ~1 sample after power step transition to avoid deadtime bias in dynamics fit
+                    // Skip transport delay + backlash engagement settle after any power transition
                     if (segStart > 0 && Math.abs(tr.get(segStart).powerCmd - tr.get(segStart - 1).powerCmd) > 0.15) {
-                        segStart = Math.min(n - 3, segStart + Math.max(1, (int) Math.round(rawTransportDelay / Math.max(0.001, meanDt))));
+                        segStart = Math.min(n - 3, segStart + Math.max(2, (int) Math.round(rawTransportDelay / Math.max(0.001, meanDt)) + 1));
                     }
                     int segEnd = segStart;
                     while (segEnd < n - 2
@@ -1717,23 +1732,23 @@ public class CalibrateTurretController extends LinearOpMode {
                 omegaNNoise = Math.sqrt(0.35 / Math.max(1e-7, p.kAVoltsPerRadS2 * sigmaRad));
             }
             double omegaNBacklash = (qs.backlashDeg > 0.5)
-                    ? (42.0 / Math.sqrt(Math.max(1.0, qs.backlashDeg)))
+                    ? (36.0 / Math.sqrt(Math.max(1.0, qs.backlashDeg)))
                     : 60.0;
 
             double omegaNBound = Math.min(Math.min(omegaNDelay, omegaNEsoBound),
                     Math.min(omegaNNoise, omegaNBacklash));
-            p.omegaN = clamp(omegaNBound, 12.0, 48.0);
-            p.dampingRatio = (qs.backlashDeg > 0.4) ? 1.08 : 1.0;
+            p.omegaN = clamp(omegaNBound, 14.0, 48.0);
+            p.dampingRatio = (qs.backlashDeg > 0.4) ? 1.12 : 1.0;
 
-            // ESO bandwidth: 2.4 * omegaN, bounded strictly by discrete observer stability
-            p.omegaO = clamp(2.4 * p.omegaN, 35.0, Math.min(160.0, omegaOMaxDiscrete));
+            // ESO bandwidth: 2.5 * omegaN, bounded strictly by discrete observer stability
+            p.omegaO = clamp(2.5 * p.omegaN, 40.0, Math.min(160.0, omegaOMaxDiscrete));
 
             // Dual-encoder collocated velocity blend scaled conservatively to measured backlash
             if (!stage0.motorEncoderConnected) {
                 p.collocatedBlend = 0.0;
                 warnings.add("motorTurret internal encoder not detected: collocated damping disabled.");
             } else {
-                p.collocatedBlend = clamp(0.08 + 0.10 * qs.backlashDeg, 0.10, 0.22);
+                p.collocatedBlend = clamp(0.08 + 0.08 * qs.backlashDeg, 0.10, 0.22);
             }
 
             // Diagnostic warnings
@@ -1891,7 +1906,7 @@ public class CalibrateTurretController extends LinearOpMode {
             return vel;
         }
 
-        private static double estimateStepOnsetLatency(List<TimeSample> tr) {
+        private static double estimateStepOnsetLatency(List<TimeSample> tr, boolean useMotorEnc) {
             if (tr.size() < 12) return Double.NaN;
             int stepIdx = -1;
             for (int i = 1; i < tr.size(); i++) {
@@ -1903,30 +1918,33 @@ public class CalibrateTurretController extends LinearOpMode {
             if (stepIdx < 0 || stepIdx + 6 >= tr.size()) return Double.NaN;
 
             double tStep = tr.get(stepIdx).tSec;
-            double pos0 = tr.get(stepIdx).quadPosDeg;
+            double pos0 = useMotorEnc ? tr.get(stepIdx).motorPosDeg : tr.get(stepIdx).quadPosDeg;
             double dir = tr.get(stepIdx).powerCmd >= 0 ? 1.0 : -1.0;
 
-            // Find first sample where turret has moved >= 0.25 deg, and subtract ideal parabolic kinematic rise time
-            double threshDeg = 0.25;
+            // Motor encoder resolution is 0.2435 deg/tick (use 0.50 deg threshold); quad is 0.022 deg (0.25 deg)
+            double threshDeg = useMotorEnc ? 0.50 : 0.25;
             for (int i = stepIdx + 1; i < tr.size(); i++) {
-                double disp = dir * (tr.get(i).quadPosDeg - pos0);
+                double curPos = useMotorEnc ? tr.get(i).motorPosDeg : tr.get(i).quadPosDeg;
+                double prevPos = useMotorEnc ? tr.get(i - 1).motorPosDeg : tr.get(i - 1).quadPosDeg;
+                double disp = dir * (curPos - pos0);
                 if (disp >= threshDeg) {
                     double tHit = tr.get(i).tSec;
-                    double prevDisp = dir * (tr.get(i - 1).quadPosDeg - pos0);
+                    double prevDisp = dir * (prevPos - pos0);
                     double frac = (disp > prevDisp) ? (threshDeg - prevDisp) / (disp - prevDisp) : 0.0;
                     double tCross = tr.get(i - 1).tSec + frac * (tHit - tr.get(i - 1).tSec);
 
                     // Estimate initial acceleration from next ~30 ms to subtract kinematic travel time sqrt(2*d/a)
-                    double aEstDegS2 = 3000.0;
+                    double aEstDegS2 = 5000.0;
                     int refIdx = Math.min(tr.size() - 1, i + 4);
                     double dtRef = tr.get(refIdx).tSec - tCross;
                     if (dtRef > 0.008) {
-                        double dispRef = dir * (tr.get(refIdx).quadPosDeg - pos0);
-                        aEstDegS2 = clamp((2.0 * dispRef) / (dtRef * dtRef), 500.0, 20000.0);
+                        double refPos = useMotorEnc ? tr.get(refIdx).motorPosDeg : tr.get(refIdx).quadPosDeg;
+                        double dispRef = dir * (refPos - pos0);
+                        aEstDegS2 = clamp((2.0 * dispRef) / (dtRef * dtRef), 500.0, 25000.0);
                     }
                     double kinematicRise = Math.sqrt(2.0 * threshDeg / aEstDegS2);
                     double delay = (tCross - tStep) - kinematicRise;
-                    return clamp(delay, 0.0, 0.030);
+                    return clamp(delay, 0.0, 0.020);
                 }
             }
             return Double.NaN;

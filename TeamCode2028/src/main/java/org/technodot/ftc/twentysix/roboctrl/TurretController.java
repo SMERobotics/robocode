@@ -440,14 +440,11 @@ public class TurretController {
 
         // Known nonlinear torque feedforward + ESO disturbance cancellation.
         // Plant convention: kA*vDot + kV*v + V_known + V_d = V_cmd, so +vDistHat cancels V_d.
-        // Near zero velocity, add a conservative error-directed stiction pre-bias (55% of kS, strictly
-        // below breakaway so it cannot chatter at e=0) to eliminate slow final-degree stiction creep.
+        // Keep friction feedforward strictly velocity-directed (never add high-slope position-error
+        // stiction jumps, which add undamped proportional gain across gear backlash and cause hunting).
         double kSVel = (leadVelRadS >= 0.0 ? params.kSKineticCwVolts : params.kSKineticCcwVolts)
                 + params.flywheelDeltaKsPerKRadS * fwKRadS;
-        double velTanh = Math.tanh(leadVelRadS / Math.max(1e-3, params.stictionSmoothVelRadS));
-        double restWeight = 1.0 - velTanh * velTanh; // sech^2(v / v_stict): 1 at rest, 0 while moving
-        double stictionAssist = 0.55 * kSDir * restWeight * Math.tanh(errorRad / (0.60 * DEG_TO_RAD));
-        double vFrictionFf = kSVel * velTanh + stictionAssist;
+        double vFrictionFf = kSVel * Math.tanh(leadVelRadS / Math.max(1e-3, params.stictionSmoothVelRadS));
         double vWireFf = wireTorqueVolts(leadThetaRad);
         double vDistHat = kA * distAccelHatRadS2;
 
