@@ -170,6 +170,8 @@ public class TurretController {
     // Dual-encoder alignment & failover state
     private boolean motorOffsetInitialized = false;
     private double motorToQuadOffsetDeg = 0.0;
+    private double prevMotorPosRad = 0.0;
+    private double filteredMotorVelRadS = 0.0;
     private double backlashResidualDeg = 0.0;
     private boolean usingMotorFallback = false;
 
@@ -214,6 +216,8 @@ public class TurretController {
         delayCount = 0;
         motorOffsetInitialized = false;
         motorToQuadOffsetDeg = 0.0;
+        prevMotorPosRad = 0.0;
+        filteredMotorVelRadS = 0.0;
         backlashResidualDeg = 0.0;
         usingMotorFallback = false;
         hasResolvedTarget = false;
@@ -343,11 +347,27 @@ public class TurretController {
             }
         }
 
-        double motorVelRadS = motorVelDegPerSec * DEG_TO_RAD;
+        // Low-lag collocated motor velocity from finite-differenced motorPosDeg (avoids Lynx
+        // hardware getVelocity() ~15 ms window lag & ~12 deg/s LSB quantization during fine hold)
+        double motorPosRad = motorPosDeg * DEG_TO_RAD;
+        if (motorEncAvailable) {
+            if (!initialized) {
+                prevMotorPosRad = motorPosRad;
+                filteredMotorVelRadS = motorVelDegPerSec * DEG_TO_RAD;
+            } else {
+                double rawMotorVelRadS = (motorPosRad - prevMotorPosRad) / dt;
+                prevMotorPosRad = motorPosRad;
+                double velAlpha = clamp(1.0 - Math.exp(-Math.max(40.0, 1.5 * params.omegaO) * dt), 0.1, 0.85);
+                filteredMotorVelRadS += velAlpha * (rawMotorVelRadS - filteredMotorVelRadS);
+            }
+        } else {
+            filteredMotorVelRadS = 0.0;
+        }
+
         double blend = (motorEncAvailable && !usingMotorFallback)
-                ? clamp(params.collocatedBlend, 0.0, 0.6)
+                ? clamp(params.collocatedBlend, 0.0, 0.45)
                 : 0.0;
-        double fusedVelRadS = (1.0 - blend) * leadVelRadS + blend * motorVelRadS;
+        double fusedVelRadS = (1.0 - blend) * leadVelRadS + blend * filteredMotorVelRadS;
         lastFusedVelDegPerSec = fusedVelRadS * RAD_TO_DEG;
 
         // --- 4. Minimum-time multi-turn target selection inside [minSoftLimitDeg, maxSoftLimitDeg] ---

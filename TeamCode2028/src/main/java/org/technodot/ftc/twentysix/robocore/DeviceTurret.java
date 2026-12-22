@@ -9,17 +9,23 @@ import org.technodot.ftc.twentysix.roboctrl.TurretController;
 
 public class DeviceTurret extends Device {
 
+    // Cache battery voltage at 20 Hz because LynxVoltageSensor.getVoltage() performs a blocking
+    // non-bulk LynxGetADCCommand (~3 ms per call).
+    private static final long VOLTAGE_REFRESH_NS = 50_000_000L;
+
     private static DcMotorEx motorTurret;
     private static VoltageSensor voltageSensor;
     private static TurretController controller;
 
     private static double heading = 0.0; // [0, 360) deg
     private static boolean enabled = true;
+    private static double cachedBusVoltage = 12.0;
+    private static long lastVoltageReadNs = 0L;
 
     @Override
     public void init() {
         motorTurret = h.get(DcMotorEx.class, "motorTurret");
-        motorTurret.setDirection(DcMotorEx.Direction.FORWARD);
+        motorTurret.setDirection(DcMotorEx.Direction.REVERSE);
         motorTurret.setZeroPowerBehavior(DcMotorEx.ZeroPowerBehavior.BRAKE);
         motorTurret.setMode(DcMotor.RunMode.RUN_WITHOUT_ENCODER);
         motorTurret.setPower(0.0);
@@ -34,6 +40,8 @@ public class DeviceTurret extends Device {
 
         controller = new TurretController(Configuration.buildTurretParams());
         controller.setTargetHeadingDeg(heading);
+        cachedBusVoltage = (voltageSensor != null) ? voltageSensor.getVoltage() : 12.0;
+        lastVoltageReadNs = System.nanoTime();
     }
 
     @Override
@@ -62,7 +70,7 @@ public class DeviceTurret extends Device {
             double motorVelDegPerSec = motorEncAvail
                     ? motorTurret.getVelocity() / TurretController.MOTOR_TICKS_PER_TURRET_DEG
                     : 0.0;
-            double busVoltage = (voltageSensor != null) ? voltageSensor.getVoltage() : 12.0;
+            double busVoltage = readCachedBusVoltage();
             double flywheelVelRadS = DeviceExtake.getVelocityRadPerSec();
 
             double power = controller.update(
@@ -121,5 +129,17 @@ public class DeviceTurret extends Device {
 
     public static TurretController getController() {
         return controller;
+    }
+
+    private static double readCachedBusVoltage() {
+        long nowNs = System.nanoTime();
+        if (voltageSensor != null && (nowNs - lastVoltageReadNs) >= VOLTAGE_REFRESH_NS) {
+            double v = voltageSensor.getVoltage();
+            if (Double.isFinite(v) && v > 4.0) {
+                cachedBusVoltage = v;
+            }
+            lastVoltageReadNs = nowNs;
+        }
+        return cachedBusVoltage;
     }
 }

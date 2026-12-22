@@ -64,6 +64,7 @@ public class CalibrateTurretController extends LinearOpMode {
     private static final double STALL_TIMEOUT_SEC = 2.5;
     private static final double MIN_SAFE_VOLTAGE = 7.5;
     private static final double NOMINAL_ARMATURE_OHM = 1.30; // 12V / 9.2A stall (5203 Yellow Jacket)
+    private static final long VOLTAGE_CACHE_NS = 25_000_000L; // 40 Hz (avoids ~3 ms blocking ADC read per tick)
 
     // Pre-start configurable options
     private boolean runFlywheelPass = true;
@@ -80,6 +81,8 @@ public class CalibrateTurretController extends LinearOpMode {
 
     private boolean motorEncoderAvailable = false;
     private double restBatteryVoltage = 12.0;
+    private double cachedBusVoltage = 12.0;
+    private long lastVoltageReadNs = 0L;
 
     // =========================================================================
     // Main Entry Point
@@ -180,7 +183,7 @@ public class CalibrateTurretController extends LinearOpMode {
         }
 
         motorTurret = hardwareMap.get(DcMotorEx.class, "motorTurret");
-        motorTurret.setDirection(DcMotorEx.Direction.FORWARD);
+        motorTurret.setDirection(DcMotorEx.Direction.REVERSE);
         motorTurret.setZeroPowerBehavior(DcMotor.ZeroPowerBehavior.BRAKE);
         motorTurret.setMode(DcMotor.RunMode.RUN_WITHOUT_ENCODER);
         motorTurret.setPower(0.0);
@@ -389,13 +392,13 @@ public class CalibrateTurretController extends LinearOpMode {
     private double measureBreakawayVolts(int dir) {
         TimeSample start = readSample(0.0);
         ElapsedTime timer = new ElapsedTime();
-        double rampVoltsPerSec = 0.45;
-        double maxVolts = 3.5;
+        double rampVoltsPerSec = 0.55;
+        double maxVolts = 4.5;
 
         while (opModeIsActive()) {
             double vBus = readVoltage();
             double cmdV = Math.min(maxVolts, timer.seconds() * rampVoltsPerSec);
-            double u = Range.clip((dir * cmdV) / vBus, -0.35, 0.35);
+            double u = Range.clip((dir * cmdV) / vBus, -0.45, 0.45);
             motorTurret.setPower(u);
 
             TimeSample s = readSample(u);
@@ -405,7 +408,9 @@ public class CalibrateTurretController extends LinearOpMode {
             }
             if (cmdV >= maxVolts) {
                 motorTurret.setPower(0.0);
-                throw new CalibrationAbortException("Turret failed to break stiction below 3.5 V! Check binding.");
+                throw new CalibrationAbortException(String.format(Locale.US,
+                        "Turret failed to break stiction below %.1f V (%s, dPos=%.2f deg)! Check binding.",
+                        maxVolts, dir > 0 ? "CW" : "CCW", s.quadPosDeg - start.quadPosDeg));
             }
             telemetry.addData("Phase", "Stage 1A: Breakaway ramp (%s)", dir > 0 ? "CW" : "CCW");
             telemetry.addData("Applied V", "%.2f V | dPos=%.2f deg", cmdV, s.quadPosDeg - start.quadPosDeg);
@@ -434,25 +439,26 @@ public class CalibrateTurretController extends LinearOpMode {
             clearHubCaches();
             DeviceEncoder.read();
             double pos = DeviceEncoder.getPosition();
-            checkSafetyOrAbort(pos);
+            double vBus = readCachedVoltage(false);
+            checkSafetyOrAbort(pos, vBus);
 
             if ((dir > 0 && pos >= toDeg) || (dir < 0 && pos <= toDeg)) {
                 break;
             }
+            double vel = DeviceEncoder.getVelocity();
+            double err = targetVelDegS - vel;
+            integral = Range.clip(integral + err * dt, -45.0, 45.0);
+            double cmdV = dir * 0.65 + 0.018 * targetVelDegS + 0.025 * err + 0.08 * integral;
+            double u = Range.clip(cmdV / vBus, -0.45, 0.45);
+            motorTurret.setPower(u);
+
             if (Math.abs(pos - lastPos) > 0.5) {
                 lastPos = pos;
                 stallTimer.reset();
             } else if (stallTimer.seconds() > STALL_TIMEOUT_SEC) {
-                throw new CalibrationAbortException("Stalled during " + label);
+                throw new CalibrationAbortException(String.format(Locale.US,
+                        "Stalled during %s (pos=%.2f, vel=%.1f, cmdV=%.2f V)", label, pos, vel, cmdV));
             }
-
-            double vel = DeviceEncoder.getVelocity();
-            double err = targetVelDegS - vel;
-            integral = Range.clip(integral + err * dt, -35.0, 35.0);
-            double vBus = readVoltage();
-            double cmdV = dir * 0.65 + 0.018 * targetVelDegS + 0.025 * err + 0.08 * integral;
-            double u = Range.clip(cmdV / vBus, -0.35, 0.35);
-            motorTurret.setPower(u);
 
             TimeSample sample = captureCurrentSample(now, vBus, u);
             // Exclude first & last 12 deg where acceleration/deceleration transients occur
@@ -528,9 +534,11 @@ public class CalibrateTurretController extends LinearOpMode {
         List<TimeSample> trace = new ArrayList<>(400);
         ElapsedTime timer = new ElapsedTime();
 
+        // Command flywheel velocity once (Control Hub RUN_USING_ENCODER maintains it autonomously)
+        if (flywheelActive) motorExtake.setVelocity(fwTargetTicksS);
+
         // Capture ~40 ms pre-step baseline at rest for clean deadtime detection
         while (opModeIsActive() && timer.seconds() < 0.04) {
-            if (flywheelActive) motorExtake.setVelocity(fwTargetTicksS);
             motorTurret.setPower(0.0);
             trace.add(readSampleAt(timer.seconds(), 0.0));
         }
@@ -542,12 +550,12 @@ public class CalibrateTurretController extends LinearOpMode {
 
         while (opModeIsActive()) {
             double now = timer.seconds();
-            if (flywheelActive) motorExtake.setVelocity(fwTargetTicksS);
 
             clearHubCaches();
             DeviceEncoder.read();
             double pos = DeviceEncoder.getPosition();
-            checkSafetyOrAbort(pos);
+            double vBus = readCachedVoltage(false);
+            checkSafetyOrAbort(pos, vBus);
 
             double vel = DeviceEncoder.getVelocity();
             if (!braking) {
@@ -565,14 +573,13 @@ public class CalibrateTurretController extends LinearOpMode {
                 // Active reverse brake until velocity crosses near zero, then stop
                 if (dir * vel <= 12.0) {
                     motorTurret.setPower(0.0);
-                    trace.add(captureCurrentSample(now, readVoltage(), 0.0));
+                    trace.add(captureCurrentSample(now, vBus, 0.0));
                     break;
                 }
                 u = brakePower;
             }
 
             motorTurret.setPower(u);
-            double vBus = readVoltage();
             trace.add(captureCurrentSample(now, vBus, u));
 
             if (now - lastTelemSec > 0.10) {
@@ -597,14 +604,17 @@ public class CalibrateTurretController extends LinearOpMode {
         double plugStartSec = 0.0;
         double lastTelemSec = 0.0;
 
+        if (flywheelActive) motorExtake.setVelocity(fwTargetTicksS);
+
         while (opModeIsActive() && timer.seconds() < 1.5) {
             double now = timer.seconds();
-            if (flywheelActive) motorExtake.setVelocity(fwTargetTicksS);
 
             clearHubCaches();
             DeviceEncoder.read();
             double pos = DeviceEncoder.getPosition();
-            checkSafetyOrAbort(pos);
+            // Force live ADC read during active plugging window to capture peak sag accurately
+            double vBus = readCachedVoltage(plugging);
+            checkSafetyOrAbort(pos, vBus);
             double vel = DeviceEncoder.getVelocity();
 
             if (!plugging) {
@@ -621,14 +631,13 @@ public class CalibrateTurretController extends LinearOpMode {
             } else {
                 if (dir * vel <= 5.0 || (now - plugStartSec) > 0.45) {
                     motorTurret.setPower(0.0);
-                    trace.add(captureCurrentSample(now, readVoltage(), 0.0));
+                    trace.add(captureCurrentSample(now, vBus, 0.0));
                     break;
                 }
                 u = -accelPower;
             }
 
             motorTurret.setPower(u);
-            double vBus = readVoltage();
             trace.add(captureCurrentSample(now, vBus, u));
 
             if (now - lastTelemSec > 0.10) {
@@ -670,12 +679,12 @@ public class CalibrateTurretController extends LinearOpMode {
             sleep(15);
         }
 
-        // 3A: 2.0 s stationary turret vibration & Goertzel spectrum capture (46.4 Hz check)
+        // 3A: 2.0 s stationary turret vibration & Goertzel spectrum capture (high-rate lean loop)
         List<TimeSample> stationarySamples = new ArrayList<>(800);
         ElapsedTime vibTimer = new ElapsedTime();
+        motorExtake.setVelocity(flywheelTargetTicksPerSec);
         motorTurret.setPower(0.0); // BRAKE mode
         while (opModeIsActive() && vibTimer.seconds() < 2.0) {
-            motorExtake.setVelocity(flywheelTargetTicksPerSec);
             stationarySamples.add(readSampleAt(vibTimer.seconds(), 0.0));
         }
 
@@ -739,9 +748,9 @@ public class CalibrateTurretController extends LinearOpMode {
             clearHubCaches();
             DeviceEncoder.read();
             double pos = DeviceEncoder.getPosition();
-            checkSafetyOrAbort(pos);
+            double vBus = readCachedVoltage(false);
+            checkSafetyOrAbort(pos, vBus);
 
-            double vBus = readVoltage();
             double mPos = motorEncoderAvailable
                     ? motorTurret.getCurrentPosition() / TurretController.MOTOR_TICKS_PER_TURRET_DEG
                     : 0.0;
@@ -788,36 +797,52 @@ public class CalibrateTurretController extends LinearOpMode {
         ElapsedTime stallTimer = new ElapsedTime();
         double lastPos = readSample(0.0).quadPosDeg;
         double lastTelem = 0.0;
+        double prevSec = 0.0;
+        double stictionBoostV = 0.0;
         ElapsedTime timer = new ElapsedTime();
 
         while (opModeIsActive()) {
+            double now = timer.seconds();
+            double dt = Math.max(0.001, Math.min(0.05, now - prevSec));
+            prevSec = now;
+
             clearHubCaches();
             DeviceEncoder.read();
             double pos = DeviceEncoder.getPosition();
-            checkSafetyOrAbort(pos);
+            double vBus = readCachedVoltage(false);
+            checkSafetyOrAbort(pos, vBus);
 
             double err = clampedTarget - pos;
             double vel = DeviceEncoder.getVelocity();
-            if (Math.abs(err) < 1.0 && Math.abs(vel) < 8.0) {
+            if (Math.abs(err) < 1.5 && Math.abs(vel) < 10.0) {
                 break;
             }
+
+            // Ramp stiction breakaway boost whenever stuck near zero speed; decay fast once moving
+            if (Math.abs(vel) < 4.0) {
+                stictionBoostV = Math.min(2.8, stictionBoostV + 1.8 * dt);
+            } else if (Math.abs(vel) > 6.0) {
+                stictionBoostV = Math.max(0.0, stictionBoostV - 6.0 * dt);
+            }
+
+            double refVel = Range.clip(err * 3.0, -speedDegPerSec, speedDegPerSec);
+            double cmdV = Math.signum(err) * (0.65 + stictionBoostV) + 0.018 * refVel + 0.025 * (refVel - vel);
+            double u = Range.clip(cmdV / vBus, -0.45, 0.45);
+            motorTurret.setPower(u);
+
             if (Math.abs(pos - lastPos) > 0.5) {
                 lastPos = pos;
                 stallTimer.reset();
             } else if (stallTimer.seconds() > STALL_TIMEOUT_SEC) {
-                throw new CalibrationAbortException("Stalled while moving to " + clampedTarget + " deg (" + label + ")");
+                throw new CalibrationAbortException(String.format(Locale.US,
+                        "Stalled while moving to %.1f deg (%s | pos=%.2f, err=%.2f, vel=%.1f, cmdV=%.2f V)",
+                        clampedTarget, label, pos, err, vel, cmdV));
             }
 
-            double refVel = Range.clip(err * 3.0, -speedDegPerSec, speedDegPerSec);
-            double vBus = readVoltage();
-            double cmdV = Math.signum(refVel) * 0.65 + 0.018 * refVel + 0.025 * (refVel - vel);
-            double u = Range.clip(cmdV / vBus, -0.45, 0.45);
-            motorTurret.setPower(u);
-
-            if (timer.seconds() - lastTelem > 0.10) {
-                lastTelem = timer.seconds();
+            if (now - lastTelem > 0.10) {
+                lastTelem = now;
                 telemetry.addData("Phase", label);
-                telemetry.addData("Pos -> Tgt", "%.1f -> %.1f deg", pos, clampedTarget);
+                telemetry.addData("Pos -> Tgt", "%.1f -> %.1f deg (V=%.2f)", pos, clampedTarget, cmdV);
                 telemetry.update();
             }
         }
@@ -853,8 +878,9 @@ public class CalibrateTurretController extends LinearOpMode {
         clearHubCaches();
         DeviceEncoder.read();
         double pos = DeviceEncoder.getPosition();
-        checkSafetyOrAbort(pos);
-        return captureCurrentSample(tSec, readVoltage(), powerCmd);
+        double vBus = readCachedVoltage(false);
+        checkSafetyOrAbort(pos, vBus);
+        return captureCurrentSample(tSec, vBus, powerCmd);
     }
 
     private TimeSample captureCurrentSample(double tSec, double vBus, double powerCmd) {
@@ -874,6 +900,10 @@ public class CalibrateTurretController extends LinearOpMode {
     }
 
     private void checkSafetyOrAbort(double posDeg) {
+        checkSafetyOrAbort(posDeg, readCachedVoltage(false));
+    }
+
+    private void checkSafetyOrAbort(double posDeg, double vBus) {
         if (!DeviceEncoder.isHealthy()) {
             throw new CalibrationAbortException(String.format(Locale.US,
                     "OctoQuad health lost! connected=%s seeded=%s syncErr=%.2f deg",
@@ -884,7 +914,6 @@ public class CalibrateTurretController extends LinearOpMode {
                     "HARD SAFETY ABORT: Turret reached %.1f deg (limit +/-%.0f deg, wiring +/-%.0f deg)!",
                     posDeg, HARD_ABORT_LIMIT_DEG, PHYSICAL_WIRING_LIMIT_DEG));
         }
-        double vBus = readVoltage();
         if (vBus < MIN_SAFE_VOLTAGE) {
             throw new CalibrationAbortException(String.format(Locale.US,
                     "Battery brownout detected (%.2f V < %.1f V)!", vBus, MIN_SAFE_VOLTAGE));
@@ -895,6 +924,15 @@ public class CalibrateTurretController extends LinearOpMode {
         for (LynxModule module : lynxModules) {
             module.clearBulkCache();
         }
+    }
+
+    private double readCachedVoltage(boolean forceRefresh) {
+        long nowNs = System.nanoTime();
+        if (forceRefresh || lastVoltageReadNs == 0L || (nowNs - lastVoltageReadNs) >= VOLTAGE_CACHE_NS) {
+            cachedBusVoltage = readVoltage();
+            lastVoltageReadNs = nowNs;
+        }
+        return cachedBusVoltage;
     }
 
     private double readVoltage() {
@@ -1628,11 +1666,14 @@ public class CalibrateTurretController extends LinearOpMode {
                 p.wireC3VoltsPerRad3 = qs.wireC3VoltsPerRad3;
             }
 
-            // Retain flywheel drag deltas only when physically significant (> 0.03 V/kRadS)
+            // Retain flywheel drag deltas only when raw measured shift clearly exceeds thermal grease drift
             if (fw.enabled) {
-                p.flywheelDeltaKvPerKRadS = (Math.abs(fw.deltaKvPerKRadS) > 0.03)
+                double fwKRadS = Math.max(0.05, fw.measuredFlywheelVelRadS * 1e-3);
+                double rawDeltaKv = Math.abs(fw.deltaKvPerKRadS * fwKRadS);
+                double rawDeltaKs = Math.abs(fw.deltaKsPerKRadS * fwKRadS);
+                p.flywheelDeltaKvPerKRadS = (rawDeltaKv > 0.04)
                         ? clamp(fw.deltaKvPerKRadS, -0.5, 1.5) : 0.0;
-                p.flywheelDeltaKsPerKRadS = (Math.abs(fw.deltaKsPerKRadS) > 0.05)
+                p.flywheelDeltaKsPerKRadS = (rawDeltaKs > 0.14)
                         ? clamp(fw.deltaKsPerKRadS, -0.5, 1.5) : 0.0;
             }
 
@@ -1656,32 +1697,38 @@ public class CalibrateTurretController extends LinearOpMode {
             // Braking headroom kappa: reserves margin for voltage sag + thermal R_a drift
             p.brakingHeadroomKappa = clamp(0.92 - 0.04 * worstSag, 0.82, 0.93);
 
-            // Closed-loop bandwidth omegaN from Nyquist phase-margin delay bound + noise ceiling
-            double kVAvg = 0.5 * (p.kVCwVoltsPerRadS + p.kVCcwVoltsPerRadS);
-            double alpha = kVAvg / p.kAVoltsPerRadS2;
-            double omegaNDelay = 0.35 / Math.max(0.003, dynOff.tauEffSec);
+            // Closed-loop bandwidth omegaN MUST strictly respect:
+            //   1. Nyquist delay phase-margin ceiling (0.30 / tauEff)
+            //   2. ESO time-scale separation (omegaO >= 2.4 * omegaN, with omegaO <= 0.70 / dt)
+            //   3. Vibration noise & gear-backlash describing-function ceiling
+            // Never force omegaN above these stability bounds even for light turrets with high alpha = kV/kA.
+            double omegaOMaxDiscrete = 0.70 / Math.max(0.002, dynOff.meanDtSec);
+            double omegaNDelay = 0.30 / Math.max(0.003, dynOff.tauEffSec);
+            double omegaNEsoBound = omegaOMaxDiscrete / 2.4;
 
-            double omegaNNoise = 65.0;
+            double omegaNNoise = 60.0;
             if (fw.enabled && fw.stationaryPosRmsDeg > 0.04) {
-                // Keep RMS proportional chatter K_p * sigma_theta <= 0.35 V
                 double sigmaRad = fw.stationaryPosRmsDeg * DEG_TO_RAD;
                 omegaNNoise = Math.sqrt(0.35 / Math.max(1e-7, p.kAVoltsPerRadS2 * sigmaRad));
             }
+            double omegaNBacklash = (qs.backlashDeg > 0.5)
+                    ? (42.0 / Math.sqrt(Math.max(1.0, qs.backlashDeg)))
+                    : 60.0;
 
-            double omegaNMin = Math.max(18.0, 1.5 * alpha);
-            p.omegaN = clamp(Math.min(omegaNDelay, omegaNNoise), omegaNMin, 60.0);
-            p.dampingRatio = 1.0;
+            double omegaNBound = Math.min(Math.min(omegaNDelay, omegaNEsoBound),
+                    Math.min(omegaNNoise, omegaNBacklash));
+            p.omegaN = clamp(omegaNBound, 12.0, 48.0);
+            p.dampingRatio = (qs.backlashDeg > 0.4) ? 1.08 : 1.0;
 
-            // ESO bandwidth: 2.5 * omegaN, bounded by discrete sampling stability (omegaO * dt <= 0.75)
-            double omegaOMaxDiscrete = 0.75 / Math.max(0.002, dynOff.meanDtSec);
-            p.omegaO = clamp(2.5 * p.omegaN, 45.0, Math.min(180.0, omegaOMaxDiscrete));
+            // ESO bandwidth: 2.4 * omegaN, bounded strictly by discrete observer stability
+            p.omegaO = clamp(2.4 * p.omegaN, 35.0, Math.min(160.0, omegaOMaxDiscrete));
 
-            // Dual-encoder collocated velocity blend scaled to measured mechanical backlash
+            // Dual-encoder collocated velocity blend scaled conservatively to measured backlash
             if (!stage0.motorEncoderConnected) {
                 p.collocatedBlend = 0.0;
                 warnings.add("motorTurret internal encoder not detected: collocated damping disabled.");
             } else {
-                p.collocatedBlend = clamp(0.10 + 0.18 * qs.backlashDeg, 0.12, 0.35);
+                p.collocatedBlend = clamp(0.08 + 0.10 * qs.backlashDeg, 0.10, 0.22);
             }
 
             // Diagnostic warnings

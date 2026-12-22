@@ -26,14 +26,14 @@ public class Configuration {
     public static double TURRET_MAX_SOFT_LIMIT_DEG = 255.0;
     public static double TURRET_BARRIER_LIMIT_DEG = 265.0;
 
-    // Identified plant constants (SI: Volts, rad, s)
-    public static double TURRET_KS_STATIC_CW_V = 0.70;
-    public static double TURRET_KS_STATIC_CCW_V = 0.70;
-    public static double TURRET_KS_KINETIC_CW_V = 0.45;
-    public static double TURRET_KS_KINETIC_CCW_V = 0.45;
-    public static double TURRET_KV_CW_V_PER_RAD_S = 1.00;
-    public static double TURRET_KV_CCW_V_PER_RAD_S = 1.00;
-    public static double TURRET_KA_V_PER_RAD_S2 = 0.10;
+    // Identified plant constants (SI: Volts, rad, s) — populated from 3-run calibration mean
+    public static double TURRET_KS_STATIC_CW_V = 0.5200;
+    public static double TURRET_KS_STATIC_CCW_V = 0.5100;
+    public static double TURRET_KS_KINETIC_CW_V = 0.4700;
+    public static double TURRET_KS_KINETIC_CCW_V = 0.5000;
+    public static double TURRET_KV_CW_V_PER_RAD_S = 1.0670;
+    public static double TURRET_KV_CCW_V_PER_RAD_S = 1.0620;
+    public static double TURRET_KA_V_PER_RAD_S2 = 0.0391;
 
     // Cubic wire-loom torque feedforward: V_wire(theta_rad) = c0 + c1*theta + c3*theta^3
     public static double TURRET_WIRE_C0_V = 0.0;
@@ -50,12 +50,12 @@ public class Configuration {
     public static double TURRET_DCM_LOW_DUTY_BOOST_V = 0.0;
 
     // Closed-loop bandwidth, observer bandwidth, transport lead, braking headroom & collocated damping
-    public static double TURRET_TRANSPORT_DELAY_SEC = 0.004;
-    public static double TURRET_BRAKING_KAPPA = 0.90;
-    public static double TURRET_OMEGA_N_RAD_S = 40.0;
-    public static double TURRET_DAMPING_RATIO = 1.0;
-    public static double TURRET_OMEGA_O_RAD_S = 100.0;
-    public static double TURRET_COLLOCATED_BLEND = 0.25;
+    public static double TURRET_TRANSPORT_DELAY_SEC = 0.006;
+    public static double TURRET_BRAKING_KAPPA = 0.85;
+    public static double TURRET_OMEGA_N_RAD_S = 24.0;
+    public static double TURRET_DAMPING_RATIO = 1.08;
+    public static double TURRET_OMEGA_O_RAD_S = 58.0;
+    public static double TURRET_COLLOCATED_BLEND = 0.17;
 
     /** Builds a {@link TurretController.Params} instance populated from the calibrated constants above. */
     public static TurretController.Params buildTurretParams() {
