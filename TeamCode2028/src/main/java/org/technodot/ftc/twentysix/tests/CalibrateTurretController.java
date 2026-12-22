@@ -120,6 +120,8 @@ public class CalibrateTurretController extends LinearOpMode {
             CalibrationResult result = CalibrationMath.synthesizeCalibration(
                     stage0, qs, dynOff, fwResult, restBatteryVoltage
             );
+            // Log Stage 0-4 results immediately so they are preserved even if Stage 5 is interrupted
+            RobotLog.ii(TAG, "\n" + CalibrationMath.formatConfigurationSnippet(result, null));
 
             // Stage 5: Live closed-loop verification with synthesized Params
             VerifySummary verify = null;
@@ -706,15 +708,16 @@ public class CalibrateTurretController extends LinearOpMode {
         driveSlowlyToAngle(0.0, 80.0, "Stage 5: Positioning at 0 deg for closed-loop verification");
         waitUntilTurretStopped("Stage 5: Settling at 0 deg");
 
-        // Sequence tests small, medium, large bidirectional slews, plus wrap-around boundary safety
-        double[] targetsWrappedDeg = {15.0, 75.0, 255.0, 75.0, 220.0, 290.0, 0.0};
+        // Sequence tests small, medium, large CCW & CW slews, plus wrap-around boundary safety.
+        // Every resolved target stays strictly inside [-210, +210] deg (>= 40 deg inside +-250 hard abort).
+        double[] targetsWrappedDeg = {15.0, 75.0, 260.0, 80.0, 210.0, 290.0, 0.0};
         String[] labels = {
                 "Small +15 deg",
                 "Medium +60 deg",
-                "Large +180 deg",
-                "Large -180 deg",
-                "Approach +220 deg",
-                "Wrap Test (220->290 => -70)",
+                "Large -175 deg (75->-100)",
+                "Large +180 deg (-100->+80)",
+                "Approach +210 deg",
+                "Wrap Test (210->290 => -70)",
                 "Return 0 deg"
         };
 
@@ -781,6 +784,8 @@ public class CalibrateTurretController extends LinearOpMode {
                 telemetry.addData("Phase", "Stage 5: " + label);
                 telemetry.addData("Track", "pos=%.2f | tgt=%.1f | err=%.2f | mode=%s",
                         pos, ctrl.getResolvedTargetDeg(), ctrl.getErrorDeg(), ctrl.getMode());
+                telemetry.addData("Ctrl", "Vcmd=%.2f | Vd=%.2f | Vbus=%.2f",
+                        ctrl.getLastCommandedVoltage(), ctrl.getEstimatedDisturbanceVolts(), vBus);
                 telemetry.update();
             }
         }
