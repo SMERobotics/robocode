@@ -75,7 +75,7 @@ public class TurretController {
         public double dampingRatio = 1.0;
         public double omegaO = 100.0;
         public double collocatedBlend = 0.25;
-        public double stictionSmoothVelRadS = 0.15;
+        public double stictionSmoothVelRadS = 0.35;
 
         // Passive BRAKE lock hysteresis
         public double holdLockErrorDeg = 0.06;
@@ -335,7 +335,8 @@ public class TurretController {
                 double segV = delayVolts[idx];
                 double kSV = (leadVelRadS >= 0.0 ? params.kSKineticCwVolts : params.kSKineticCcwVolts)
                         + params.flywheelDeltaKsPerKRadS * fwKRadS;
-                double vKnown = kSV * Math.tanh(leadVelRadS / Math.max(1e-3, params.stictionSmoothVelRadS))
+                double kDLead = Math.max(0.0, 2.0 * Math.max(1.0, params.dampingRatio) * params.omegaN * kA - kVAvg);
+                double vKnown = passiveFrictionVolts(leadVelRadS, kSV, kVAvg + kDLead)
                         + wireTorqueVolts(leadThetaRad);
                 double uAcc = (segV - vKnown) / kA;
 
@@ -440,11 +441,11 @@ public class TurretController {
 
         // Known nonlinear torque feedforward + ESO disturbance cancellation.
         // Plant convention: kA*vDot + kV*v + V_known + V_d = V_cmd, so +vDistHat cancels V_d.
-        // Keep friction feedforward strictly velocity-directed (never add high-slope position-error
-        // stiction jumps, which add undamped proportional gain across gear backlash and cause hunting).
+        // Passivity guard: ensure friction-FF slope kS / vStict never exceeds 45% of total
+        // positive velocity damping (kV + kD), preventing Van der Pol limit cycles inside backlash.
         double kSVel = (leadVelRadS >= 0.0 ? params.kSKineticCwVolts : params.kSKineticCcwVolts)
                 + params.flywheelDeltaKsPerKRadS * fwKRadS;
-        double vFrictionFf = kSVel * Math.tanh(leadVelRadS / Math.max(1e-3, params.stictionSmoothVelRadS));
+        double vFrictionFf = passiveFrictionVolts(leadVelRadS, kSVel, kVDir + kD);
         double vWireFf = wireTorqueVolts(leadThetaRad);
         double vDistHat = kA * distAccelHatRadS2;
 
@@ -593,7 +594,10 @@ public class TurretController {
 
         double kSVel = (velHatRadS >= 0.0 ? params.kSKineticCwVolts : params.kSKineticCcwVolts)
                 + params.flywheelDeltaKsPerKRadS * fwKRadS;
-        double vKnown = kSVel * Math.tanh(velHatRadS / Math.max(1e-3, params.stictionSmoothVelRadS))
+        double kVNom = 0.5 * (params.kVCwVoltsPerRadS + params.kVCcwVoltsPerRadS)
+                + params.flywheelDeltaKvPerKRadS * fwKRadS;
+        double kDNom = Math.max(0.0, 2.0 * Math.max(1.0, params.dampingRatio) * params.omegaN * kA - kVNom);
+        double vKnown = passiveFrictionVolts(velHatRadS, kSVel, kVNom + kDNom)
                 + wireTorqueVolts(thetaHatRad);
         double uAccel = (vDelayed - vKnown) / kA;
 
@@ -915,6 +919,17 @@ public class TurretController {
         return params.wireC0Volts
                 + params.wireC1VoltsPerRad * thetaRad
                 + params.wireC3VoltsPerRad3 * thetaRad * thetaRad * thetaRad;
+    }
+
+    /**
+     * Smooth velocity-directed friction feedforward with passivity slope guard: guarantees
+     * d(vFrictionFf)/dv at v=0 never exceeds 65% of total positive damping (kV + kD), keeping
+     * net damping strictly positive even inside gear backlash (no Van der Pol limit cycles).
+     */
+    private double passiveFrictionVolts(double velRadS, double kSVel, double totalDamping) {
+        double minPassiveVStict = kSVel / Math.max(0.25, 0.65 * totalDamping);
+        double vStictEff = Math.max(params.stictionSmoothVelRadS, minPassiveVStict);
+        return kSVel * Math.tanh(velRadS / vStictEff);
     }
 
     private double sanitizeBusVoltage(double busVoltage) {

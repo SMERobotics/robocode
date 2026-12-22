@@ -116,14 +116,20 @@ public class CalibrateTurretController extends LinearOpMode {
             }
             if (!opModeIsActive()) return;
 
-            // Stage 4: Synthesize optimal Damped-PTOS + ESO + collocated Params
+            // Stage 4: Synthesize initial closed-form Damped-PTOS + ESO + collocated Params
             CalibrationResult result = CalibrationMath.synthesizeCalibration(
                     stage0, qs, dynOff, fwResult, restBatteryVoltage
             );
-            // Log Stage 0-4 results immediately so they are preserved even if Stage 5 is interrupted
+
+            // Stage 4.5: Empirical closed-loop bandwidth auto-tuner (finds max stable wN on real robot)
+            if (runLiveVerification && opModeIsActive()) {
+                runStage45ClosedLoopAutoTune(result);
+            }
+
+            // Log final Stage 0-4.5 results immediately so they are preserved even if Stage 5 is interrupted
             RobotLog.ii(TAG, "\n" + CalibrationMath.formatConfigurationSnippet(result, null));
 
-            // Stage 5: Live closed-loop verification with synthesized Params
+            // Stage 5: Live closed-loop verification with auto-tuned Params
             VerifySummary verify = null;
             if (runLiveVerification) {
                 verify = runStage5LiveVerification(result.params);
@@ -700,6 +706,75 @@ public class CalibrateTurretController extends LinearOpMode {
         motorTurret.setPower(0.0);
 
         return CalibrationMath.analyzeFlywheelCoupling(stationarySamples, dynOff, dynOn);
+    }
+
+    // =========================================================================
+    // Stage 4.5: Empirical Closed-Loop Bandwidth Auto-Tuner (Max Stable Speed)
+    // =========================================================================
+    private void runStage45ClosedLoopAutoTune(CalibrationResult res) {
+        TurretController.Params p = res.params;
+        double meanDt = Math.max(0.003, res.dynOff.meanDtSec);
+        double omegaOMax = Math.min(140.0, 0.62 / meanDt);
+        double maxCandidateWn = Math.min(45.0, omegaOMax / 2.3);
+        double minCandidateWn = 12.0;
+
+        driveSlowlyToAngle(0.0, 85.0, "Stage 4.5: Centering for closed-loop auto-tune");
+        waitUntilTurretStopped("Stage 4.5: Settling at 0 deg");
+
+        double bestStableWn = -1.0;
+        double curWn = Range.clip(p.omegaN, minCandidateWn, maxCandidateWn);
+
+        for (int iter = 0; iter < 5 && opModeIsActive(); iter++) {
+            p.omegaN = curWn;
+            p.omegaO = Range.clip(2.4 * curWn, 32.0, omegaOMax);
+
+            TurretController probeCtrl = new TurretController(p);
+            probeCtrl.reset();
+            DeviceEncoder.read();
+
+            // Bidirectional +/-45 deg stability & speed probe
+            StepVerifyMetric mCw = executeClosedLoopVerifyStep(
+                    probeCtrl, 45.0,
+                    String.format(Locale.US, "AutoTune[%d] wN=%.1f (+45)", iter + 1, curWn), 1.0);
+            StepVerifyMetric mCcw = executeClosedLoopVerifyStep(
+                    probeCtrl, 0.0,
+                    String.format(Locale.US, "AutoTune[%d] wN=%.1f (0)", iter + 1, curWn), 1.0);
+
+            double probeOs = Math.max(mCw.overshootDeg, mCcw.overshootDeg);
+            double probeRms = Math.max(mCw.holdRmsDeg, mCcw.holdRmsDeg);
+            boolean stable = (probeRms <= 0.16 && probeOs <= 0.55);
+
+            RobotLog.ii(TAG, String.format(Locale.US,
+                    "Stage 4.5 iter %d: wN=%.1f wO=%.1f -> maxOS=%.2f deg, maxRms=%.3f deg (%s)",
+                    iter + 1, curWn, p.omegaO, probeOs, probeRms, stable ? "STABLE" : "UNSTABLE"));
+
+            if (stable) {
+                bestStableWn = Math.max(bestStableWn, curWn);
+                if (curWn >= maxCandidateWn - 0.5) {
+                    break; // Already at discrete stability ceiling
+                }
+                double nextWn = Math.min(maxCandidateWn, curWn * 1.18);
+                if (nextWn - curWn < 1.0) break;
+                curWn = nextWn;
+            } else {
+                if (bestStableWn > 0.0) {
+                    // Found upper stability edge; stop searching upward
+                    break;
+                }
+                if (curWn <= minCandidateWn + 0.5) {
+                    break;
+                }
+                curWn = Math.max(minCandidateWn, curWn * 0.78);
+            }
+        }
+
+        // Apply 8% safety backoff below highest proven-stable wN for match-day thermal/voltage margin
+        double finalWn = (bestStableWn > 0.0)
+                ? Range.clip(bestStableWn * 0.92, minCandidateWn, maxCandidateWn)
+                : curWn;
+        p.omegaN = finalWn;
+        p.omegaO = Range.clip(2.4 * finalWn, 32.0, omegaOMax);
+        motorTurret.setPower(0.0);
     }
 
     // =========================================================================
@@ -1423,8 +1498,14 @@ public class CalibrateTurretController extends LinearOpMode {
 
             double meanDt = dts.isEmpty() ? 0.005 : mean(dts);
             double p99Dt = dts.isEmpty() ? 0.010 : percentile(dts, 0.99);
-            double rawTransportDelay = onsetDelays.isEmpty() ? 0.004 : clamp(median(onsetDelays), 0.0, 0.015);
-            double tauEff = clamp(rawTransportDelay + 0.5 * meanDt, 0.0025, 0.030);
+            // Physical FTC Control Hub + OctoQuad pipeline always incurs at least ~0.55*meanDt of
+            // I2C/Lynx/electrical latency even when discrete sampling under-estimates onset delay.
+            double minPhysicalTransport = clamp(0.55 * meanDt, 0.0025, 0.007);
+            double rawTransportDelay = onsetDelays.isEmpty()
+                    ? minPhysicalTransport
+                    : clamp(median(onsetDelays), minPhysicalTransport, 0.015);
+            double jitterMargin = 0.25 * Math.max(0.0, p99Dt - meanDt);
+            double tauEff = clamp(rawTransportDelay + 0.5 * meanDt + jitterMargin, 0.005, 0.030);
 
             // 2. Build integral-form regression rows across all constant-sign active windows
             //    int(V - V_wire) dt = kA*dv + kV+*dTheta+ + kV-*dTheta- + kS+*dt+ + kS-*dt-
@@ -1718,12 +1799,12 @@ public class CalibrateTurretController extends LinearOpMode {
             p.brakingHeadroomKappa = clamp(0.92 - 0.04 * worstSag, 0.82, 0.93);
 
             // Closed-loop bandwidth omegaN MUST strictly respect:
-            //   1. Nyquist delay phase-margin ceiling (0.30 / tauEff)
-            //   2. ESO time-scale separation (omegaO >= 2.4 * omegaN, with omegaO <= 0.70 / dt)
+            //   1. Nyquist delay phase-margin ceiling (0.28 / tauEff)
+            //   2. ESO time-scale separation (omegaO >= 2.4 * omegaN, with omegaO <= 0.62 / dt so
+            //      even p99 loop-jitter spikes stay well-damped)
             //   3. Vibration noise & gear-backlash describing-function ceiling
-            // Never force omegaN above these stability bounds even for light turrets with high alpha = kV/kA.
-            double omegaOMaxDiscrete = 0.70 / Math.max(0.002, dynOff.meanDtSec);
-            double omegaNDelay = 0.30 / Math.max(0.003, dynOff.tauEffSec);
+            double omegaOMaxDiscrete = 0.62 / Math.max(0.002, dynOff.meanDtSec);
+            double omegaNDelay = 0.28 / Math.max(0.004, dynOff.tauEffSec);
             double omegaNEsoBound = omegaOMaxDiscrete / 2.4;
 
             double omegaNNoise = 60.0;
@@ -1732,16 +1813,16 @@ public class CalibrateTurretController extends LinearOpMode {
                 omegaNNoise = Math.sqrt(0.35 / Math.max(1e-7, p.kAVoltsPerRadS2 * sigmaRad));
             }
             double omegaNBacklash = (qs.backlashDeg > 0.5)
-                    ? (36.0 / Math.sqrt(Math.max(1.0, qs.backlashDeg)))
-                    : 60.0;
+                    ? (34.0 / Math.sqrt(Math.max(1.0, qs.backlashDeg)))
+                    : 50.0;
 
             double omegaNBound = Math.min(Math.min(omegaNDelay, omegaNEsoBound),
                     Math.min(omegaNNoise, omegaNBacklash));
-            p.omegaN = clamp(omegaNBound, 14.0, 48.0);
+            p.omegaN = clamp(omegaNBound, 12.0, 42.0);
             p.dampingRatio = (qs.backlashDeg > 0.4) ? 1.12 : 1.0;
 
-            // ESO bandwidth: 2.5 * omegaN, bounded strictly by discrete observer stability
-            p.omegaO = clamp(2.5 * p.omegaN, 40.0, Math.min(160.0, omegaOMaxDiscrete));
+            // ESO bandwidth: 2.4 * omegaN, bounded strictly by discrete observer stability
+            p.omegaO = clamp(2.4 * p.omegaN, 32.0, Math.min(140.0, omegaOMaxDiscrete));
 
             // Dual-encoder collocated velocity blend scaled conservatively to measured backlash
             if (!stage0.motorEncoderConnected) {
