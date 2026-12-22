@@ -727,53 +727,65 @@ public class CalibrateTurretController extends LinearOpMode {
         waitUntilTurretStopped("Stage 4.5: Settling at 0 deg");
 
         double bestStableWn = -1.0;
+        double bestStableZeta = p.dampingRatio;
         double curWn = Range.clip(p.omegaN, minCandidateWn, maxCandidateWn);
+        double curZeta = Range.clip(p.dampingRatio, 1.0, 1.45);
 
         for (int iter = 0; iter < 5 && opModeIsActive(); iter++) {
             p.omegaN = curWn;
+            p.dampingRatio = curZeta;
             p.omegaO = Range.clip(2.4 * curWn, 36.0, omegaOMax);
 
             TurretController probeCtrl = new TurretController(p);
             probeCtrl.reset();
             DeviceEncoder.read();
 
-            // Bidirectional +/-45 deg stability & speed probe (1.25 s each so low-wN probes finish settling)
+            // Bidirectional +/-45 deg stability & speed probe (1.25 s each so probes finish settling)
             StepVerifyMetric mCw = executeClosedLoopVerifyStep(
                     probeCtrl, 45.0,
-                    String.format(Locale.US, "AutoTune[%d] wN=%.1f (+45)", iter + 1, curWn), 1.25);
+                    String.format(Locale.US, "AutoTune[%d] wN=%.1f z=%.2f (+45)", iter + 1, curWn, curZeta), 1.25);
             StepVerifyMetric mCcw = executeClosedLoopVerifyStep(
                     probeCtrl, 0.0,
-                    String.format(Locale.US, "AutoTune[%d] wN=%.1f (0)", iter + 1, curWn), 1.25);
+                    String.format(Locale.US, "AutoTune[%d] wN=%.1f z=%.2f (0)", iter + 1, curWn, curZeta), 1.25);
 
             double probeOs = Math.max(mCw.overshootDeg, mCcw.overshootDeg);
             double probeStd = Math.max(mCw.holdStdDeg, mCcw.holdStdDeg);
             double probeRms = Math.max(mCw.holdRmsDeg, mCcw.holdRmsDeg);
 
-            // Critically: distinguish oscillation (high holdStdDeg or high overshoot) from sluggish
-            // static undershoot (low holdStdDeg with non-zero mean error). Never lower wN on undershoot!
-            boolean oscillating = (probeStd > 0.14 || probeOs > 0.65);
+            // Three-way classification:
+            //   1. Real chatter/limit-cycle (probeStd > 0.14 deg) -> lower wN
+            //   2. Smooth single overshoot with zero chatter (probeStd <= 0.14 && probeOs > 0.50)
+            //      -> increase dampingRatio (adds active kD braking without crushing Kp!)
+            //   3. Crisp & stable -> record best and step wN upward to find max stable speed
+            boolean chattering = (probeStd > 0.14);
+            boolean smoothOvershoot = (!chattering && probeOs > 0.50);
 
             RobotLog.ii(TAG, String.format(Locale.US,
-                    "Stage 4.5 iter %d: wN=%.1f wO=%.1f -> maxOS=%.2f deg, std=%.3f deg, rms=%.3f deg (%s)",
-                    iter + 1, curWn, p.omegaO, probeOs, probeStd, probeRms, oscillating ? "OSC/OS" : "STABLE"));
+                    "Stage 4.5 iter %d: wN=%.1f z=%.2f wO=%.1f -> maxOS=%.2f, std=%.3f, rms=%.3f (%s)",
+                    iter + 1, curWn, curZeta, p.omegaO, probeOs, probeStd, probeRms,
+                    chattering ? "CHATTER" : (smoothOvershoot ? "OVERSHOOT" : "STABLE")));
 
-            if (!oscillating) {
-                bestStableWn = Math.max(bestStableWn, curWn);
-                if (curWn >= maxCandidateWn - 0.5) {
-                    break; // Reached discrete ESO/Nyquist ceiling stably
+            if (!chattering && !smoothOvershoot) {
+                if (curWn >= bestStableWn) {
+                    bestStableWn = curWn;
+                    bestStableZeta = curZeta;
                 }
-                double nextWn = Math.min(maxCandidateWn, curWn * 1.18);
+                if (curWn >= maxCandidateWn - 0.5) {
+                    break;
+                }
+                double nextWn = Math.min(maxCandidateWn, curWn * 1.15);
                 if (nextWn - curWn < 1.0) break;
                 curWn = nextWn;
+            } else if (smoothOvershoot && curZeta < 1.42) {
+                curZeta = Math.min(1.45, curZeta + 0.16);
             } else {
                 if (bestStableWn > 0.0) {
-                    // Found upper stability boundary; stop searching upward
-                    break;
+                    break; // Found upper stability edge
                 }
                 if (curWn <= minCandidateWn + 0.5) {
                     break;
                 }
-                curWn = Math.max(minCandidateWn, curWn * 0.80);
+                curWn = Math.max(minCandidateWn, curWn * 0.82);
             }
         }
 
@@ -782,6 +794,7 @@ public class CalibrateTurretController extends LinearOpMode {
                 ? Range.clip(bestStableWn * 0.94, minCandidateWn, maxCandidateWn)
                 : curWn;
         p.omegaN = finalWn;
+        p.dampingRatio = (bestStableWn > 0.0) ? bestStableZeta : curZeta;
         p.omegaO = Range.clip(2.4 * finalWn, 36.0, omegaOMax);
         motorTurret.setPower(0.0);
     }
@@ -1049,8 +1062,8 @@ public class CalibrateTurretController extends LinearOpMode {
             telemetry.addData("KA", "%.5f V/(rad/s^2) (R^2=%.4f)", p.kAVoltsPerRadS2, res.dynOff.rSquared);
             telemetry.addData("WIRE c0/c1/c3", "%.4f / %.4f / %.5f", p.wireC0Volts, p.wireC1VoltsPerRad, p.wireC3VoltsPerRad3);
             telemetry.addData("FW dKv/dKs (kRad/s)", "%.4f / %.4f", p.flywheelDeltaKvPerKRadS, p.flywheelDeltaKsPerKRadS);
-            telemetry.addData("GAIN kappa/wN/wO/col", "%.3f / %.1f / %.1f / %.3f",
-                    p.brakingHeadroomKappa, p.omegaN, p.omegaO, p.collocatedBlend);
+            telemetry.addData("GAIN k/wN/wO/z/col", "%.3f / %.1f / %.1f / %.2f / %.3f",
+                    p.brakingHeadroomKappa, p.omegaN, p.omegaO, p.dampingRatio, p.collocatedBlend);
             telemetry.addData("I_MAX_PLUG / DCM", "%.1f A / %.3f V", p.maxPluggingCurrentAmps, p.dcmLowDutyBoostVolts);
         } else if (page == 1) {
             telemetry.addLine("=== PHYSICAL & FLYWHEEL DIAGNOSTICS ===");

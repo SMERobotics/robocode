@@ -306,7 +306,8 @@ public class TurretController {
             distAccelHatRadS2 = 0.0;
             initialized = true;
         } else {
-            stepEso(measPosRad, dt, alphaAvg, kA, fwKRadS);
+            double preErrRad = hasResolvedTarget ? (resolvedTargetDeg * DEG_TO_RAD - measPosRad) : 0.0;
+            stepEso(measPosRad, dt, alphaAvg, kA, fwKRadS, preErrRad);
         }
 
         // --- 3. Smith-Predictor lead over transportDelaySec + dual-encoder velocity fusion ---
@@ -581,7 +582,7 @@ public class TurretController {
      *   dv/dt       = -alpha * v - d + (V_app_delayed - V_known) / kA
      *   dd/dt       = 0
      */
-    private void stepEso(double measPosRad, double dt, double alpha, double kA, double fwKRadS) {
+    private void stepEso(double measPosRad, double dt, double alpha, double kA, double fwKRadS, double errRad) {
         double e = Math.exp(-alpha * dt);
         double q1 = computeQ1(dt, alpha);
         double q2 = computeQ2(dt, alpha);
@@ -622,6 +623,18 @@ public class TurretController {
         thetaHatRad = thetaPred + esoGainsScratch[0] * innov;
         velHatRadS = velPred + esoGainsScratch[1] * innov;
         distAccelHatRadS2 = distPred + (k3Scale * esoGainsScratch[2]) * innov;
+
+        // Static-friction breakaway assist folded directly into the single ESO disturbance state
+        // (zero double-integrator lag!): activates ONLY when motionless near target (|v| < 4.5 deg/s,
+        // 0.08 deg < |e| < 3.5 deg) so static stiction breaks in ~150-200 ms instead of sitting flat.
+        double absErrRad = Math.abs(errRad);
+        if (!holdLocked
+                && Math.abs(velHatRadS) < 0.08
+                && absErrRad > (0.08 * DEG_TO_RAD)
+                && absErrRad < (3.5 * DEG_TO_RAD)) {
+            double climbVoltsPerSec = clamp(2.5 * (errRad * RAD_TO_DEG), -1.8, 1.8);
+            distAccelHatRadS2 += (climbVoltsPerSec / kA) * dt;
+        }
 
         // Bound disturbance voltage estimate to prevent runaway under sensor glitches
         double maxDistAccel = (params.maxDisturbanceVoltsFraction * lastBusVoltage) / kA;
