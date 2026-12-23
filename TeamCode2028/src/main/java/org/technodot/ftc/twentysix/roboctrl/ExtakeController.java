@@ -30,6 +30,7 @@ public class ExtakeController {
         UNINITIALIZED,
         IDLE_COAST,
         SLEW_UP,
+        COAST_DOWN,
         BRAKE_DOWN,
         DEADBEAT_LAND,
         HOLD_LQG,
@@ -63,10 +64,12 @@ public class ExtakeController {
         public double reverseBrakeDiodeDropVolts = 0.90;
 
         // Timing, nominal voltage & electrical current limits
-        public double transportDelaySec = 0.006;
+        //   maxBrakeCurrentAmps <= 0.0 enforces strictly unidirectional belt-safe u >= 0
+        //   (gentle FLOAT coast on deceleration — zero reverse plugging or belt skip!).
+        public double transportDelaySec = 0.0068;
         public double nominalVoltage = 12.0;
         public double maxAccelCurrentAmps = 14.0;
-        public double maxBrakeCurrentAmps = 12.0;
+        public double maxBrakeCurrentAmps = 0.0;
 
         // Stage 3A: Empirical sensor noise decomposition
         public double bulkTimestampJitterSec = 0.00045;
@@ -415,12 +418,13 @@ public class ExtakeController {
         double vMaxCurrent = (params.maxAccelCurrentAmps > 0.0)
                 ? (vCoastLead + params.maxAccelCurrentAmps * rEff)
                 : Double.POSITIVE_INFINITY;
-        double vMinCurrent = (params.maxBrakeCurrentAmps > 0.0)
+        boolean reverseBrakingEnabled = params.maxBrakeCurrentAmps > 0.0;
+        double vMinCurrent = reverseBrakingEnabled
                 ? (vCoastLead - params.maxBrakeCurrentAmps * rEff)
-                : Double.NEGATIVE_INFINITY;
+                : vCoastLead;
 
         double vMax = Math.min(vBus, vMaxCurrent);
-        double vMin = Math.max(-vBus, vMinCurrent);
+        double vMin = reverseBrakingEnabled ? Math.max(-vBus, vMinCurrent) : vCoastLead;
 
         // Local linearized discrete dynamics at leadVelRadS (for deadbeat landing & scalar DARE)
         double omegaLoc = Math.max(0.0, 0.5 * (leadVelRadS + targetVelRadS));
@@ -435,8 +439,10 @@ public class ExtakeController {
         double brakeEngage = Math.max(holdExit * 0.85, params.brakeEngageTolRadS);
         double brakeRelease = clamp(params.brakeReleaseTolRadS, 0.5, brakeEngage * 0.75);
 
-        // Update active braking latch (prevents u=0^- jump chatter on small positive speed ripples)
-        if (inBrakeMode) {
+        // Update active braking latch (only when reverse braking is explicitly enabled on rigid shafts)
+        if (!reverseBrakingEnabled) {
+            inBrakeMode = false;
+        } else if (inBrakeMode) {
             if (-errLead <= brakeRelease) {
                 inBrakeMode = false;
             }
@@ -457,9 +463,9 @@ public class ExtakeController {
         }
 
         double vCmd;
-        boolean allowActiveBraking = inBrakeMode;
+        boolean allowActiveBraking = inBrakeMode && reverseBrakingEnabled;
 
-        if (inBrakeMode) {
+        if (inBrakeMode && reverseBrakingEnabled) {
             // Current-limited Pontryagin active braking with damped 1-tick ZOH landing
             double pLand = clamp(params.landingPole, 0.0, 0.45);
             double kDeadbeat = Math.max(0.0, (aK - pLand) / Math.max(1e-9, bK));
@@ -477,6 +483,23 @@ public class ExtakeController {
                 }
             }
             mode = Mode.BRAKE_DOWN;
+        } else if (!inHoldMode && errLead < 0.0) {
+            // Unidirectional belt-safe FLOAT coast-down: coast at u=0 until one coast tick would
+            // cross target, then catch smoothly with positive voltage (zero belt slip, zero undershoot!).
+            double coastDecel = params.coastC0RadS2
+                    + params.coastC1PerSec * Math.max(0.0, leadVelRadS)
+                    + params.coastC2PerRad * leadVelRadS * leadVelRadS;
+            double oneTickCoastDrop = coastDecel * dt;
+            if (-errLead > oneTickCoastDrop + 0.5 * holdEnter) {
+                vCmd = vCoastLead; // exact u = 0.0 FLOAT coast
+                mode = Mode.COAST_DOWN;
+            } else {
+                // Final catching tick: apply exact positive landing voltage so speed lands on target
+                double pLand = clamp(params.landingPole, 0.0, 0.45);
+                double kDeadbeat = Math.max(0.0, (aK - pLand) / Math.max(1e-9, bK));
+                vCmd = clamp(vEqTarget + kDeadbeat * errLead, vCoastLead, vMax);
+                mode = Mode.DEADBEAT_LAND;
+            }
         } else if (!inHoldMode && errLead > 0.0) {
             // Time-optimal slew / ball recovery: pinned at V_max until final landing tick
             double pLand = clamp(params.landingPole, 0.0, 0.45);
@@ -494,7 +517,7 @@ public class ExtakeController {
                 mode = Mode.DEADBEAT_LAND;
             }
         } else {
-            // Steady-state LQG hold (exact closed-form Scalar-DARE gain, stays in u >= 0)
+            // Steady-state LQG hold (exact closed-form Scalar-DARE gain, strictly u >= 0)
             double kLqr = computeScalarDareGain(aK, bK, params.lqrQe, params.lqrRu);
             lastLqrGain = kLqr;
             double vRaw = vEqTarget + kLqr * errLead;
@@ -695,10 +718,10 @@ public class ExtakeController {
         }
 
         // Kalman gains: freeze disturbance gain K2 during ball impact, hard voltage step transients,
-        // coasting, or high commanded slew/brake acceleration so thermal kA(T) mismatch during
-        // spin-up never leaks into persistent steady-state bias d_hat!
+        // coasting, or while slewing outside HOLD_LQG so thermal kA(T) inertia mismatch during
+        // spin-up never leaks into persistent steady-state bias d_hat (invariant to kA scale!).
         double expectedAccel = Math.abs(-alpha * wHat + uAccel - distAccelHatRadS2);
-        boolean highSlewAccel = expectedAccel > 140.0;
+        boolean highSlewAccel = !inHoldMode || expectedAccel > 120.0;
         double k0 = pm00 / sVar;
         double k1 = pm01 / sVar;
         double k2 = (inImpact || transientGateTicks > 0 || delayedCoast || highSlewAccel)
@@ -1044,11 +1067,18 @@ public class ExtakeController {
         return Math.max(0.0, p.transportDelaySec) + (h / 3.0) * sum;
     }
 
-    /** Exact Pontryagin minimum active-braking step-down time {@code T*(omega0 -> omegaTarget)}. */
+    /**
+     * Exact physical minimum step-down time {@code T*(omega0 -> omegaTarget)}: returns exact
+     * {@code FLOAT} coast-down time when {@code maxBrakeCurrentAmps <= 0.0}, or current-capped
+     * active-braking time otherwise.
+     */
     public static double computePontryaginMinStepDownSec(
             double omega0RadS, double omegaTargetRadS, double vBus, Params p
     ) {
         if (omegaTargetRadS >= omega0RadS - 1e-6) return 0.0;
+        if (p.maxBrakeCurrentAmps <= 0.0) {
+            return computeCoastDownSec(omega0RadS, omegaTargetRadS, p);
+        }
         double kA = Math.max(1e-5, p.kAVoltsPerRadS2);
         double rEff = Math.max(0.1, p.armatureResistanceOhms);
         int steps = 64;
@@ -1058,9 +1088,7 @@ public class ExtakeController {
         for (int i = 0; i <= steps; i++) {
             double w = omegaTargetRadS + i * h;
             double vCoast = coastEffectiveVoltage(Math.max(0.0, w), p);
-            double vMin = (p.maxBrakeCurrentAmps > 0.0)
-                    ? Math.max(-vBus, vCoast - p.maxBrakeCurrentAmps * rEff)
-                    : -vBus;
+            double vMin = Math.max(-vBus, vCoast - p.maxBrakeCurrentAmps * rEff);
             double netBrakeV = steadyStateVoltage(w, p) - vMin;
             if (netBrakeV <= 0.05) {
                 return Double.POSITIVE_INFINITY;
@@ -1069,6 +1097,37 @@ public class ExtakeController {
             sum += weight * (kA / netBrakeV);
         }
         return Math.max(0.0, p.transportDelaySec) + (h / 3.0) * sum;
+    }
+
+    /** Exact electrical-free FLOAT coast-down time {@code int(dw / (c0 + c1*w + c2*w^2))}. */
+    public static double computeCoastDownSec(double omega0RadS, double omegaTargetRadS, Params p) {
+        if (omegaTargetRadS >= omega0RadS - 1e-6) return 0.0;
+        int steps = 64;
+        double h = (omega0RadS - omegaTargetRadS) / steps;
+        double sum = 0.0;
+        for (int i = 0; i <= steps; i++) {
+            double w = Math.max(0.0, omegaTargetRadS + i * h);
+            double drag = p.coastC0RadS2 + p.coastC1PerSec * w + p.coastC2PerRad * w * w;
+            if (drag <= 1e-3) return Double.POSITIVE_INFINITY;
+            double weight = (i == 0 || i == steps) ? 1.0 : ((i % 2 == 1) ? 4.0 : 2.0);
+            sum += weight * (1.0 / drag);
+        }
+        return Math.max(0.0, p.transportDelaySec) + (h / 3.0) * sum;
+    }
+
+    /**
+     * Exact maximum physically reachable angular velocity (rad/s) at full duty {@code u = 1.0}
+     * and bus voltage {@code vBus}, solving {@code steadyStateVoltage(w) == vBus}.
+     */
+    public static double estimateMaxSpeedRadPerSec(double vBus, Params p) {
+        double vAvail = vBus - p.vBrushVolts - p.kAVoltsPerRadS2 * p.coastC0RadS2;
+        if (vAvail <= 0.0) return 0.0;
+        double b = p.kEVoltsPerRadS + p.kAVoltsPerRadS2 * p.coastC1PerSec;
+        double a = p.kAVoltsPerRadS2 * p.coastC2PerRad;
+        if (a <= 1e-10) {
+            return vAvail / Math.max(1e-6, b);
+        }
+        return (-b + Math.sqrt(b * b + 4.0 * a * vAvail)) / (2.0 * a);
     }
 
     /** Numerically accurate {@code q1 = (1 - exp(-alpha * dt)) / alpha} for all {@code alpha >= 0}. */

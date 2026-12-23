@@ -60,8 +60,8 @@ public class CalibrateExtakeController extends LinearOpMode {
     // Pre-start configurable options
     private boolean runInteractiveBallStage = false;
     private boolean runTurretCouplingStage = false;
-    private int verifyTargetTicksPerSec = 1400;
-    private double maxBrakeCurrentAmps = 12.0;
+    private int verifyTargetTicksPerSec = 1300;
+    private double maxBrakeCurrentAmps = 0.0; // 0 A = belt-safe FLOAT coast (zero belt skip!)
     private boolean quickWarmup = false;
 
     // Hardware references
@@ -95,8 +95,10 @@ public class CalibrateExtakeController extends LinearOpMode {
             CcmFitResult ccm = runStage2ACcmSteps(coast);
             if (!opModeIsActive()) return;
 
-            // Stage 2B: Current-capped reverse active braking verification
-            BrakeFitResult brake = runStage2BActiveBraking(coast, ccm);
+            // Stage 2B (opt-in only): Current-capped reverse active braking (skipped at 0 A to protect belts!)
+            BrakeFitResult brake = (maxBrakeCurrentAmps > 0.0)
+                    ? runStage2BActiveBraking(coast, ccm)
+                    : BrakeFitResult.untested();
             if (!opModeIsActive()) return;
 
             // Stage 3A: Steady-state PWM staircase -> VNH5050 DCM (gamma, V_D) + noise & spectrum
@@ -223,13 +225,21 @@ public class CalibrateExtakeController extends LinearOpMode {
                 verifyTargetTicksPerSec = Math.min(2400, verifyTargetTicksPerSec + 100);
             }
             if (gamepad1.dpad_down && !prevDown) {
-                verifyTargetTicksPerSec = Math.max(1000, verifyTargetTicksPerSec - 100);
+                verifyTargetTicksPerSec = Math.max(800, verifyTargetTicksPerSec - 100);
             }
             if (gamepad1.right_bumper && !prevRb) {
-                maxBrakeCurrentAmps = Math.min(14.0, Math.round((maxBrakeCurrentAmps + 1.0) * 10.0) / 10.0);
+                if (maxBrakeCurrentAmps <= 0.0) {
+                    maxBrakeCurrentAmps = 6.0;
+                } else {
+                    maxBrakeCurrentAmps = Math.min(14.0, Math.round((maxBrakeCurrentAmps + 1.0) * 10.0) / 10.0);
+                }
             }
             if (gamepad1.left_bumper && !prevLb) {
-                maxBrakeCurrentAmps = Math.max(6.0, Math.round((maxBrakeCurrentAmps - 1.0) * 10.0) / 10.0);
+                if (maxBrakeCurrentAmps <= 6.0) {
+                    maxBrakeCurrentAmps = 0.0;
+                } else {
+                    maxBrakeCurrentAmps = Math.round((maxBrakeCurrentAmps - 1.0) * 10.0) / 10.0;
+                }
             }
 
             prevX = gamepad1.x;
@@ -247,9 +257,11 @@ public class CalibrateExtakeController extends LinearOpMode {
             telemetry.addData("Battery V_oc", "%.2f V | Raw Ticks=%d",
                     restVocVolts, motorExtake.getCurrentPosition());
             telemetry.addLine("----------------------------------------");
-            telemetry.addData("Verify Target [U/D]", "%d ticks/s (%.0f RPM)",
+            telemetry.addData("Verify Target [U/D]", "%d ticks/s (%.0f RPM, auto-capped to 80%% max)",
                     verifyTargetTicksPerSec, (verifyTargetTicksPerSec / TICKS_PER_REV) * 60.0);
-            telemetry.addData("Max Brake I [LB/RB]", "%.1f A", maxBrakeCurrentAmps);
+            telemetry.addData("Brake Mode [LB/RB]", maxBrakeCurrentAmps <= 0.0
+                    ? "FLOAT COAST ONLY (0 A - belt-safe)"
+                    : String.format(Locale.US, "ACTIVE PLUGGING (%.1f A - direct shaft only!)", maxBrakeCurrentAmps));
             telemetry.addData("Warmup [B]", quickWarmup ? "QUICK (5 s)" : "NORMAL (15 s)");
             telemetry.addData("Stage 3B Turret [Y]", runTurretCouplingStage ? "ENABLED" : "SKIPPED");
             telemetry.addData("Stage 5 Shots [X]", (runInteractiveBallStage && servoTransfer != null)
@@ -344,22 +356,29 @@ public class CalibrateExtakeController extends LinearOpMode {
         for (int pass = 1; pass <= 2 && opModeIsActive(); pass++) {
             String label = String.format(Locale.US, "Stage 1: FLOAT coast-down (%d/2)", pass);
 
-            // Spin up cleanly to ~95% speed
+            // Spin up cleanly to ~95% speed (adapts to heavy flywheels; exits early once settled)
             ElapsedTime spinTimer = new ElapsedTime();
             motorExtake.setPower(0.95);
             double lastTelem = -1.0;
-            while (opModeIsActive() && spinTimer.seconds() < 2.2) {
+            double lastCheckSec = 0.0;
+            double lastCheckVel = 0.0;
+            while (opModeIsActive() && spinTimer.seconds() < 3.6) {
                 clearHubCaches();
                 double vBus = readVoltage(false);
                 checkVoltageOrAbort(vBus);
                 double vel = motorExtake.getVelocity();
-                if (spinTimer.seconds() - lastTelem > 0.15) {
-                    lastTelem = spinTimer.seconds();
+                double now = spinTimer.seconds();
+                if (now - lastTelem > 0.15) {
+                    lastTelem = now;
                     telemetry.addData("Phase", label + " - spinning up");
                     telemetry.addData("Vel", "%.0f ticks/s | V=%.2f", vel, vBus);
                     telemetry.update();
                 }
-                if (spinTimer.seconds() > 1.4 && vel > 2100.0) break;
+                if (now > 1.8 && (now - lastCheckSec) >= 0.35) {
+                    if (vel > 400.0 && Math.abs(vel - lastCheckVel) < 20.0) break;
+                    lastCheckVel = vel;
+                    lastCheckSec = now;
+                }
             }
 
             // Cut to u = 0.0 (FLOAT: I == 0!) and log at full bulk loop speed until stopped
@@ -431,8 +450,8 @@ public class CalibrateExtakeController extends LinearOpMode {
                 trace.add(new TimeSample(now, readVoltage(false), 0.0, ticks, motorExtake.getVelocity(), Double.NaN, 0.0));
             }
 
-            // Full u = 1.0 step (100% ON = pure CCM, zero PWM switching!)
-            double stepDuration = 2.0;
+            // Full u = 1.0 step (100% ON = pure CCM, zero PWM switching! 3.2 s covers heavy flywheels)
+            double stepDuration = 3.2;
             while (opModeIsActive() && timer.seconds() < 0.05 + stepDuration) {
                 motorExtake.setPower(1.0);
                 clearHubCaches();
@@ -461,7 +480,7 @@ public class CalibrateExtakeController extends LinearOpMode {
             restVocVolts = vocBefore;
             ElapsedTime timer = new ElapsedTime();
             motorExtake.setPower(1.0);
-            while (opModeIsActive() && timer.seconds() < 1.6) {
+            while (opModeIsActive() && timer.seconds() < 2.4) {
                 clearHubCaches();
                 int ticks = motorExtake.getCurrentPosition();
                 double now = timer.seconds();
@@ -555,18 +574,18 @@ public class CalibrateExtakeController extends LinearOpMode {
     // Stage 3A: Steady-State DCM Staircase + Noise & Spectrum Decomposition
     // =========================================================================
     private DcmNoiseResult runStage3ADcmAndNoise(CoastFitResult coast, CcmFitResult ccm) {
-        double[] duties = {0.10, 0.15, 0.22, 0.30, 0.42, 0.55, 0.70, 0.85, 1.00};
+        double[] duties = {0.15, 0.22, 0.30, 0.40, 0.50, 0.62, 0.74, 0.86, 1.00};
         List<List<TimeSample>> plateauTraces = new ArrayList<>();
 
         for (double duty : duties) {
             if (!opModeIsActive()) break;
-            List<TimeSample> trace = new ArrayList<>(500);
+            List<TimeSample> trace = new ArrayList<>(600);
             ElapsedTime timer = new ElapsedTime();
             motorExtake.setPower(duty);
             double lastTelem = -1.0;
 
-            // 1.60 s settle (deep DCM has slow time constant) + 0.80 s full-rate steady capture
-            while (opModeIsActive() && timer.seconds() < 2.40) {
+            // 1.40 s settle + 0.80 s full-rate steady capture (quadratic +kA*accel handles residual settling)
+            while (opModeIsActive() && timer.seconds() < 2.20) {
                 clearHubCaches();
                 int ticks = motorExtake.getCurrentPosition();
                 double now = timer.seconds();
@@ -701,41 +720,76 @@ public class CalibrateExtakeController extends LinearOpMode {
     }
 
     // =========================================================================
-    // Stage 4: Live Closed-Loop Verification & Empirical Chatter Guard
+    // Stage 4: Reachable Live Hold Auto-Tuner & Pontryagin Benchmark Suite
     // =========================================================================
     private VerifySummary runStage4LiveVerification(CalibrationResult res) {
-        waitUntilFlywheelStopped("Stage 4: Settling before live verification");
+        ExtakeController.Params p = res.params;
+        waitUntilFlywheelStopped("Stage 4: Settling before live hold tune");
         double vStart = readVoltage(true);
 
-        // Empirical chatter guard: quick hold probe at verifyTargetTicksPerSec; if hold PWM
-        // chatter is high on real hardware, relax r_u upward cleanly before final verification.
-        ExtakeController.Params p = res.params;
-        for (int iter = 0; iter < 3 && opModeIsActive(); iter++) {
+        // Compute physically reachable top speed at current battery voltage (with >= 18% headroom!)
+        double maxAchTicksS = ExtakeController.estimateMaxSpeedRadPerSec(vStart, p) / RAD_PER_TICK;
+        double highTgt = Math.round(Range.clip(
+                Math.min(verifyTargetTicksPerSec, 0.80 * maxAchTicksS),
+                650.0, 2200.0) / 50.0) * 50.0;
+        double lowTgt = Math.round(Range.clip(
+                0.55 * maxAchTicksS,
+                450.0, Math.max(450.0, highTgt - 200.0)) / 50.0) * 50.0;
+
+        // Stage 4A: Bidirectional steady-state hold auto-tuner AT highTgt (already settled —
+        // zero spin-up contamination!). Finds minimum steady-state RMS without PWM chatter.
+        ExtakeController holdCtrl = new ExtakeController(p);
+        executeClosedLoopStep(holdCtrl, 0.0, highTgt,
+                String.format(Locale.US, "Stage 4A: Spin-up to %.0f for hold tune", highTgt));
+
+        double bestRu = p.lqrRu;
+        double bestRms = Double.POSITIVE_INFINITY;
+        double curRu = p.lqrRu;
+
+        for (int iter = 0; iter < 4 && opModeIsActive(); iter++) {
+            p.lqrRu = curRu;
             ExtakeController probe = new ExtakeController(p);
-            StepVerifyMetric m = executeClosedLoopStep(
-                    probe, 0.0, verifyTargetTicksPerSec, 2.0,
-                    String.format(Locale.US, "Stage 4A: Hold chatter probe (%d/3)", iter + 1));
-            if (m.holdPowerStd <= 0.06 && m.holdStdTicksS <= 28.0) {
+            probe.setTargetVelocityTicksPerSec(highTgt);
+            // Warm EKF for 0.35 s at steady speed, then score pure 1.0 s hold stability
+            StepVerifyMetric m = executeSettledHoldProbe(
+                    probe, highTgt, 1.35,
+                    String.format(Locale.US, "Stage 4A: Hold tune [%d/4] rU=%.1f", iter + 1, curRu));
+
+            RobotLog.ii(TAG, String.format(Locale.US,
+                    "Stage 4A iter %d: rU=%.2f -> holdRMS=%.1f t/s, holdStd=%.1f t/s, uStd=%.3f",
+                    iter + 1, curRu, m.holdRmsTicksS, m.holdStdTicksS, m.holdPowerStd));
+
+            boolean quiet = (m.holdPowerStd <= 0.065);
+            if (quiet && m.holdRmsTicksS < bestRms) {
+                bestRms = m.holdRmsTicksS;
+                bestRu = curRu;
+            }
+            if (!quiet) {
+                // Too aggressive / chattering -> relax rU upward
+                curRu = Math.min(2000.0, curRu * 1.85);
+            } else if (m.holdPowerStd < 0.032 && curRu > 0.8) {
+                // Very quiet PWM -> probe stiffer rU to see if hold RMS tightens further
+                curRu = Math.max(0.5, curRu * 0.55);
+            } else {
                 break;
             }
-            p.lqrRu *= 1.8;
-            p.holdEnterTolRadS = Math.min(12.0, p.holdEnterTolRadS * 1.12);
-            p.holdExitTolRadS = Math.max(p.holdEnterTolRadS * 2.1, p.holdExitTolRadS);
         }
+        p.lqrRu = bestRu;
+        motorExtake.setPower(0.0);
 
-        // Full multi-step verification sequence
+        // Stage 4B: Full multi-step reachable verification sequence with dynamic Pontryagin durations
         waitUntilFlywheelStopped("Stage 4B: Settling for benchmark suite");
+        vStart = readVoltage(true);
         ExtakeController ctrl = new ExtakeController(p);
         List<StepVerifyMetric> metrics = new ArrayList<>();
+        String downTag = (p.maxBrakeCurrentAmps > 0.0) ? "Brake" : "Coast";
 
-        double lowTgt = 1200.0;
-        double highTgt = Math.max(1800.0, Math.min(2200.0, verifyTargetTicksPerSec + 400.0));
-
-        metrics.add(executeClosedLoopStep(ctrl, 0.0, lowTgt, 2.2, "Verify 0 -> 1200"));
-        metrics.add(executeClosedLoopStep(ctrl, lowTgt, highTgt, 2.2,
-                String.format(Locale.US, "Verify 1200 -> %.0f", highTgt)));
-        metrics.add(executeClosedLoopStep(ctrl, highTgt, lowTgt, 2.2,
-                String.format(Locale.US, "Verify %.0f -> 1200 (Brake)", highTgt)));
+        metrics.add(executeClosedLoopStep(ctrl, 0.0, lowTgt,
+                String.format(Locale.US, "Verify 0 -> %.0f", lowTgt)));
+        metrics.add(executeClosedLoopStep(ctrl, lowTgt, highTgt,
+                String.format(Locale.US, "Verify %.0f -> %.0f", lowTgt, highTgt)));
+        metrics.add(executeClosedLoopStep(ctrl, highTgt, lowTgt,
+                String.format(Locale.US, "Verify %.0f -> %.0f (%s)", highTgt, lowTgt, downTag)));
 
         // Gentle FLOAT coast-to-stop check (target = 0)
         ctrl.setTargetVelocityTicksPerSec(0.0);
@@ -754,27 +808,83 @@ public class CalibrateExtakeController extends LinearOpMode {
         }
         motorExtake.setPower(0.0);
 
-        return CalibrationMath.summarizeVerify(metrics, maxIdlePower < 1e-6, vStart);
+        return CalibrationMath.summarizeVerify(metrics, maxIdlePower < 1e-6, vStart, maxAchTicksS);
     }
 
-    private StepVerifyMetric executeClosedLoopStep(
-            ExtakeController ctrl, double startTicksS, double targetTicksS, double durationSec, String label
+    private StepVerifyMetric executeSettledHoldProbe(
+            ExtakeController ctrl, double targetTicksS, double durationSec, String label
     ) {
         ctrl.setTargetVelocityTicksPerSec(targetTicksS);
         ElapsedTime timer = new ElapsedTime();
         double prevSec = 0.0;
-        double vStart = readVoltage(true);
         double lastTelem = -1.0;
 
+        List<Double> holdErrors = new ArrayList<>(300);
+        List<Double> holdPowers = new ArrayList<>(300);
+
+        while (opModeIsActive() && timer.seconds() < durationSec) {
+            clearHubCaches();
+            int ticks = motorExtake.getCurrentPosition();
+            double now = timer.seconds();
+            double dt = (prevSec <= 0.0) ? 0.004 : Math.max(0.001, now - prevSec);
+            prevSec = now;
+
+            double vBus = readVoltage(false);
+            checkVoltageOrAbort(vBus);
+            double adcAge = Math.max(0.0, (System.nanoTime() - lastVoltageReadNs) * 1e-9);
+            double u = ctrl.update(ticks, vBus, adcAge, 0.0, 0.0, false, dt);
+            motorExtake.setPower(u);
+
+            double estTicksS = ctrl.getEstimatedVelocityTicksPerSec();
+            if (now >= 0.35) {
+                holdErrors.add(targetTicksS - estTicksS);
+                holdPowers.add(u);
+            }
+            if (now - lastTelem > 0.12) {
+                lastTelem = now;
+                telemetry.addData("Phase", label);
+                telemetry.addData("State", "vel=%.0f / %.0f | u=%.2f | mode=%s",
+                        estTicksS, targetTicksS, u, ctrl.getMode());
+                telemetry.update();
+            }
+        }
+        double meanErr = CalibrationMath.mean(holdErrors);
+        double rmsErr = CalibrationMath.rms(holdErrors);
+        double stdErr = CalibrationMath.stdDev(holdErrors, meanErr);
+        double pStd = CalibrationMath.stdDev(holdPowers, CalibrationMath.mean(holdPowers));
+        return new StepVerifyMetric(label, targetTicksS, targetTicksS,
+                0.0, 0.0, 100.0, 0.0, meanErr, rmsErr, stdErr, pStd);
+    }
+
+    private StepVerifyMetric executeClosedLoopStep(
+            ExtakeController ctrl, double startTicksS, double targetTicksS, String label
+    ) {
+        ctrl.setTargetVelocityTicksPerSec(targetTicksS);
+        double vStart = readVoltage(true);
         boolean steppingUp = targetTicksS > startTicksS;
+
+        double pontryaginSec = steppingUp
+                ? ExtakeController.computePontryaginMinSpinUpSec(
+                        startTicksS * RAD_PER_TICK, targetTicksS * RAD_PER_TICK, vStart, ctrl.getParams())
+                : ExtakeController.computePontryaginMinStepDownSec(
+                        startTicksS * RAD_PER_TICK, targetTicksS * RAD_PER_TICK, vStart, ctrl.getParams());
+        // Always allow enough time for theoretical T* PLUS >= 1.35 s of pure post-arrival steady hold!
+        double durationSec = Math.max(2.2,
+                (Double.isFinite(pontryaginSec) ? 1.45 * pontryaginSec : 2.5) + 1.45);
+        durationSec = Math.min(durationSec, 6.0);
+
+        ElapsedTime timer = new ElapsedTime();
+        double prevSec = 0.0;
+        double lastTelem = -1.0;
+
         double riseThreshold = steppingUp
                 ? (startTicksS + 0.95 * (targetTicksS - startTicksS))
                 : (startTicksS - 0.95 * (startTicksS - targetTicksS));
         double riseTime = Double.NaN;
         double maxOvershoot = 0.0;
 
-        List<Double> holdErrors = new ArrayList<>(300);
-        List<Double> holdPowers = new ArrayList<>(300);
+        List<Double> holdErrors = new ArrayList<>(350);
+        List<Double> holdPowers = new ArrayList<>(350);
 
         while (opModeIsActive() && timer.seconds() < durationSec) {
             clearHubCaches();
@@ -801,8 +911,11 @@ public class CalibrateExtakeController extends LinearOpMode {
                 maxOvershoot = Math.max(maxOvershoot, targetTicksS - estTicksS);
             }
 
-            // Collect steady-state hold metrics in the final 0.8 s
-            if (now >= durationSec - 0.8) {
+            // Collect steady-state hold metrics STRICTLY AFTER arrival (+0.35 s settle)
+            // so spin-up/coast-down transit never contaminates steady-state RMS!
+            boolean inPureHoldWindow = (!Double.isNaN(riseTime) && now >= riseTime + 0.35)
+                    || (Double.isNaN(riseTime) && now >= durationSec - 0.80);
+            if (inPureHoldWindow && now >= durationSec - 1.00) {
                 holdErrors.add(targetTicksS - estTicksS);
                 holdPowers.add(u);
             }
@@ -816,11 +929,6 @@ public class CalibrateExtakeController extends LinearOpMode {
             }
         }
 
-        double pontryaginSec = steppingUp
-                ? ExtakeController.computePontryaginMinSpinUpSec(
-                        startTicksS * RAD_PER_TICK, targetTicksS * RAD_PER_TICK, vStart, ctrl.getParams())
-                : ExtakeController.computePontryaginMinStepDownSec(
-                        startTicksS * RAD_PER_TICK, targetTicksS * RAD_PER_TICK, vStart, ctrl.getParams());
         double effPct = (Double.isFinite(riseTime) && riseTime > 1e-4 && Double.isFinite(pontryaginSec))
                 ? Math.min(100.0, 100.0 * (pontryaginSec / riseTime))
                 : 0.0;
@@ -1020,8 +1128,10 @@ public class CalibrateExtakeController extends LinearOpMode {
                     res.ccm.kA, res.ccm.kE, res.ccm.vBrush, res.ccm.rSquared);
             telemetry.addData("Delay / R_a / R_b", "%.1f ms | %.2f Ohm | %.3f Ohm",
                     res.ccm.tauEffSec * 1000.0, res.ccm.rEffOhms, res.ccm.rBattOhms);
-            telemetry.addData("Brake Vd / Ratio", "%.2f V | %.2fx (slip=%s)",
-                    res.brake.reverseDiodeDropVolts, res.brake.brakeKaRatio, res.brake.beltSlipWarning);
+            telemetry.addData("Brake Mode", res.brake.tested
+                    ? String.format(Locale.US, "PLUG Vd=%.2fV | ratio=%.2fx (slip=%s)",
+                    res.brake.reverseDiodeDropVolts, res.brake.brakeKaRatio, res.brake.beltSlipWarning)
+                    : "FLOAT COAST (0 A - belt-safe)");
         } else if (page == 1) {
             telemetry.addData("DCM Model", "gamma=%.4f Vd=%.2fV fast=%s",
                     res.dcmNoise.dcmGamma, res.dcmNoise.diodeDropVolts, res.dcmNoise.fastDecay);
@@ -1035,17 +1145,20 @@ public class CalibrateExtakeController extends LinearOpMode {
         } else if (page == 2) {
             telemetry.addData("EKF Qv/Qd/Qimp", "%.1f / %.1f / %.0f",
                     res.params.qVelQuietRadS2PerS, res.params.qDistQuietRadS4PerS, res.params.qVelImpactRadS2PerS);
-            telemetry.addData("LQR qE/rU/pLand", "%.2f / %.1f / %.2f",
+            telemetry.addData("LQR qE/rU/pLand", "%.2f / %.2f / %.2f",
                     res.params.lqrQe, res.params.lqrRu, res.params.landingPole);
             telemetry.addData("Guards H/B (rad/s)", "H=%.1f/%.1f | B=%.1f/%.1f",
                     res.params.holdEnterTolRadS, res.params.holdExitTolRadS,
                     res.params.brakeEngageTolRadS, res.params.brakeReleaseTolRadS);
-            telemetry.addData("Turret / ShotFF", "dDrag=%.3f | boost=%.2f V",
-                    res.params.turretDeltaDragPerRadS, res.params.shotFeedBoostVolts);
+            telemetry.addData("Max @ V_bus / Shot", "%.0f t/s @ %.1fV | boost=%.2f V",
+                    verify.maxAchievableTicksPerSec, verify.verifyBusVoltage, res.params.shotFeedBoostVolts);
         } else {
+            telemetry.addData("Max Speed @ %.1fV", "%.0f ticks/s (u=1.0 ceiling)",
+                    verify.verifyBusVoltage, verify.maxAchievableTicksPerSec);
             for (StepVerifyMetric m : verify.steps) {
-                telemetry.addData(m.label, "t=%.0fms (%.0f%% T*) os=%.0f rms=%.1f",
-                        m.riseTimeSec * 1000.0, m.speedEfficiencyPct, m.overshootTicksS, m.holdRmsTicksS);
+                telemetry.addData(m.label, "t=%.0fms (%.0f%% T*) os=%.0f rms=%.1f uStd=%.3f",
+                        m.riseTimeSec * 1000.0, m.speedEfficiencyPct, m.overshootTicksS,
+                        m.holdRmsTicksS, m.holdPowerStd);
             }
             if (shot.enabled) {
                 telemetry.addData("Shots (" + shot.shotCount + ")",
@@ -1284,11 +1397,14 @@ public class CalibrateExtakeController extends LinearOpMode {
         public final List<StepVerifyMetric> steps;
         public final boolean idleCoastZeroPowerOk;
         public final double verifyBusVoltage;
+        public final double maxAchievableTicksPerSec;
 
-        public VerifySummary(List<StepVerifyMetric> steps, boolean idleCoastZeroPowerOk, double verifyBusVoltage) {
+        public VerifySummary(List<StepVerifyMetric> steps, boolean idleCoastZeroPowerOk,
+                             double verifyBusVoltage, double maxAchievableTicksPerSec) {
             this.steps = steps;
             this.idleCoastZeroPowerOk = idleCoastZeroPowerOk;
             this.verifyBusVoltage = verifyBusVoltage;
+            this.maxAchievableTicksPerSec = maxAchievableTicksPerSec;
         }
     }
 
@@ -2004,15 +2120,16 @@ public class CalibrateExtakeController extends LinearOpMode {
             p.transportDelaySec = ccm.tauEffSec;
             p.nominalVoltage = clamp(stage0.restVocVolts, 11.5, 13.5);
             p.maxAccelCurrentAmps = 14.0;
-            p.maxBrakeCurrentAmps = clamp(maxBrakeCurrentAmps, 6.0, 14.0);
+            p.maxBrakeCurrentAmps = (maxBrakeCurrentAmps <= 0.0) ? 0.0 : clamp(maxBrakeCurrentAmps, 6.0, 14.0);
 
             p.bulkTimestampJitterSec = dcmNoise.bulkJitterSec;
             p.hallNoiseRad = dcmNoise.hallNoiseRad;
             p.turretDeltaDragPerRadS = turretCoupling.enabled ? turretCoupling.deltaDragPerRadS : 0.0;
 
-            // Size EKF covariances relative to empirical noise & loop rate
+            // Size EKF covariances relative to empirical noise & actual reachable speed range
             double dtNom = clamp(ccm.meanDtSec, 0.002, 0.015);
-            double wNom = 350.0; // ~1560 ticks/s (~3340 RPM)
+            double wMaxEst = ExtakeController.estimateMaxSpeedRadPerSec(p.nominalVoltage, p);
+            double wNom = clamp(0.65 * wMaxEst, 140.0, 420.0);
             double radPerTick = TWO_PI / TICKS_PER_REV;
             double rNom = (radPerTick * radPerTick) / 12.0
                     + Math.pow(wNom * p.bulkTimestampJitterSec, 2)
@@ -2032,22 +2149,35 @@ public class CalibrateExtakeController extends LinearOpMode {
             double sigmaW = computeSteadyStateEkfVelStd(p, wNom, dtNom);
 
             // Size Scalar-DARE LQR r_u so:
-            //   1) Closed-loop hold bandwidth stays safely below delay & resonance ceilings
-            //   2) 3 * K_lqr * sigma_w stays comfortably inside steady-state cruise drag margin
+            //   1) Closed-loop hold bandwidth stays safely below delay & belt-torsion ceilings
+            //   2) Voltage ripple fits comfortably inside BOTH bottom drag margin and top bus headroom
+            //   3) Actual PWM duty ripple (via local du/dV across DCM/CCM) stays quiet (sigma_u <= 0.032)
             double alphaNom = (p.kEVoltsPerRadS / p.kAVoltsPerRadS2)
                     + p.coastC1PerSec + 2.0 * p.coastC2PerRad * wNom;
             double aNom = Math.exp(-alphaNom * dtNom);
             double bNom = ExtakeController.computeQ1(dtNom, alphaNom) / p.kAVoltsPerRadS2;
 
-            double maxHoldBw = Math.min(24.0, 0.30 / Math.max(0.004, p.transportDelaySec));
-            if (dcmNoise.peakResonanceRad > 0.04 && dcmNoise.peakResonanceHz > 15.0) {
-                maxHoldBw = Math.min(maxHoldBw, (TWO_PI * dcmNoise.peakResonanceHz) / 4.0);
+            double maxHoldBw = Math.min(8.5, 0.15 / Math.max(0.004, p.transportDelaySec));
+            if (dcmNoise.peakResonanceRad > 0.025 && dcmNoise.peakResonanceHz > 12.0) {
+                maxHoldBw = Math.min(maxHoldBw, (TWO_PI * dcmNoise.peakResonanceHz) / 6.0);
             }
-            double kMaxBw = Math.max(0.005, (aNom - Math.exp(-maxHoldBw * dtNom)) / Math.max(1e-9, bNom));
-            double dragHeadroom = Math.max(0.4,
-                    ExtakeController.steadyStateVoltage(wNom, p) - ExtakeController.coastEffectiveVoltage(wNom, p));
-            double kMaxRipple = (0.35 * dragHeadroom) / Math.max(0.5, 3.0 * sigmaW);
-            double targetK = clamp(Math.min(kMaxBw, kMaxRipple), 0.008, 0.14);
+            double kMaxBw = Math.max(0.01, (aNom - Math.exp(-maxHoldBw * dtNom)) / Math.max(1e-9, bNom));
+            double vSsNom = ExtakeController.steadyStateVoltage(wNom, p);
+            double dragHeadroom = Math.max(0.4, vSsNom - ExtakeController.coastEffectiveVoltage(wNom, p));
+            double topHeadroom = Math.max(0.6, p.nominalVoltage - vSsNom);
+            double minMargin = Math.min(dragHeadroom, topHeadroom);
+            double kMaxVoltRipple = (0.35 * minMargin) / Math.max(0.5, 3.0 * sigmaW);
+
+            // Local PWM sensitivity du/dV at operating point (captures DCM slope amplification!)
+            double uPlus = ExtakeController.voltageToPower(vSsNom + 0.25, wNom, p.nominalVoltage, false, p);
+            double uMinus = ExtakeController.voltageToPower(
+                    Math.max(ExtakeController.coastEffectiveVoltage(wNom, p) + 0.05, vSsNom - 0.25),
+                    wNom, p.nominalVoltage, false, p);
+            double duDv = Math.max(1.0 / p.nominalVoltage, Math.abs(uPlus - uMinus) / 0.50);
+            double kMaxDutyRipple = 0.032 / Math.max(1e-4, sigmaW * duDv);
+
+            double kMaxInertia = clamp(12.0 * p.kAVoltsPerRadS2, 0.12, 0.65);
+            double targetK = clamp(Math.min(kMaxBw, Math.min(kMaxVoltRipple, kMaxDutyRipple)), 0.015, kMaxInertia);
 
             // Solve inverse DARE for r_u (with q_e = 1.0) matching targetK
             p.lqrQe = 1.0;
@@ -2143,7 +2273,13 @@ public class CalibrateExtakeController extends LinearOpMode {
         public static VerifySummary summarizeVerify(
                 List<StepVerifyMetric> steps, boolean idleCoastOk, double busV
         ) {
-            return new VerifySummary(steps, idleCoastOk, busV);
+            return new VerifySummary(steps, idleCoastOk, busV, 0.0);
+        }
+
+        public static VerifySummary summarizeVerify(
+                List<StepVerifyMetric> steps, boolean idleCoastOk, double busV, double maxAchTicksS
+        ) {
+            return new VerifySummary(steps, idleCoastOk, busV, maxAchTicksS);
         }
 
         /** Formats a ready-to-paste {@code Configuration.java} constants block + diagnostic summary. */
@@ -2163,11 +2299,17 @@ public class CalibrateExtakeController extends LinearOpMode {
                     res.brake.tested, res.brake.reverseDiodeDropVolts, res.brake.brakeKaRatio,
                     res.brake.beltSlipWarning, res.dcmNoise.peakResonanceRad, res.dcmNoise.peakResonanceHz));
             if (verify != null) {
+                if (verify.maxAchievableTicksPerSec > 0.0) {
+                    sb.append(String.format(Locale.US,
+                            "// Max u=1.0 Speed @ %.2fV: %.0f ticks/s (recommended target <= %.0f ticks/s)\n",
+                            verify.verifyBusVoltage, verify.maxAchievableTicksPerSec,
+                            0.82 * verify.maxAchievableTicksPerSec));
+                }
                 for (StepVerifyMetric m : verify.steps) {
                     sb.append(String.format(Locale.US,
-                            "// Verify [%s]: rise=%.0fms (T*=%.0fms, %.1f%%) os=%.1f t/s holdRMS=%.1f t/s\n",
+                            "// Verify [%s]: rise=%.0fms (T*=%.0fms, %.1f%%) os=%.1f t/s holdRMS=%.1f t/s uStd=%.3f\n",
                             m.label, m.riseTimeSec * 1000.0, m.pontryaginMinSec * 1000.0,
-                            m.speedEfficiencyPct, m.overshootTicksS, m.holdRmsTicksS));
+                            m.speedEfficiencyPct, m.overshootTicksS, m.holdRmsTicksS, m.holdPowerStd));
                 }
                 sb.append(String.format(Locale.US, "// Idle FLOAT zero-power verified=%s\n",
                         verify.idleCoastZeroPowerOk));
