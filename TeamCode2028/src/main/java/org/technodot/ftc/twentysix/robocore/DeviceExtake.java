@@ -128,6 +128,10 @@ public class DeviceExtake extends Device {
         return targetTicksPerSec;
     }
 
+    public static double getErrorTicksPerSec() {
+        return controller.getErrorTicksPerSec();
+    }
+
     /** Low-lag EKF-estimated flywheel velocity in encoder ticks/s. */
     public static double getVelocityTicksPerSec() {
         if (controller != null) {

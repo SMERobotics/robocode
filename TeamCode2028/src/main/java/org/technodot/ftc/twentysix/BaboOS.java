@@ -71,13 +71,17 @@ public class BaboOS extends OpMode {
 
         DeviceDrive.setRobotCentricDrive(-gamepad1.left_stick_y, gamepad1.left_stick_x, gamepad1.right_stick_x);
         DeviceIntake.setPower(gamepad1.left_trigger);
-        if (gamepad1.right_trigger > 0.75) DeviceTransfer.open();
+        DeviceExtake.setVelocity(gamepad1.right_trigger > 0.5 ? 1300 : 0);
+        if (gamepad1.right_trigger > 0.5 && Math.abs(DeviceExtake.getErrorTicksPerSec()) < 20) DeviceTransfer.open();
         else DeviceTransfer.close();
-        DeviceExtake.setVelocity(gamepad1.right_trigger * 1300);
         if (gamepad1.a) DeviceIntake.setFlowerDown();
         if (gamepad1.b) DeviceIntake.setFlowerUp();
-        if (gamepad1.right_bumper) DeviceTurret.setHeadingTarget(DeviceTurret.getHeadingTarget() + 10.0);
-        if (gamepad1.left_bumper) DeviceTurret.setHeadingTarget(DeviceTurret.getHeadingTarget() - 10.0);
+        if (gamepad1.right_bumper) DeviceTurret.setHeadingTarget(DeviceTurret.getHeadingTarget() + 1.0);
+        if (gamepad1.left_bumper) DeviceTurret.setHeadingTarget(DeviceTurret.getHeadingTarget() - 1.0);
+        if (gamepad1.dpadUpWasPressed()) DeviceTurret.setHeadingTarget(0);
+        if (gamepad1.dpadRightWasPressed()) DeviceTurret.setHeadingTarget(90);
+        if (gamepad1.dpadDownWasPressed()) DeviceTurret.setHeadingTarget(180);
+        if (gamepad1.dpadLeftWasPressed()) DeviceTurret.setHeadingTarget(270);
 
         beginStage(Device::loop);
         pushTelemetry("running");

@@ -96,8 +96,8 @@ public class Configuration {
     }
 
     // =========================================================================
-    // Extake Time-Optimal + CCM/DCM + Adaptive-Q EKF Controller Parameters
-    // Final multi-run consensus across 6 robot calibrations (cold/warm, 12.5-13.2 V).
+    // ExtakeController parameters
+    // Calibrated 12/23/2026
     // =========================================================================
     public static double EXTAKE_TICKS_PER_REV = 28.0;
 
