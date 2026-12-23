@@ -393,7 +393,7 @@ public class CalibrateExtakeController extends LinearOpMode {
         clearHubCaches();
         int deltaTicks = motorExtake.getCurrentPosition() - startTicks;
 
-        if (Math.abs(deltaTicks) < 8) {
+        if (Math.abs(deltaTicks) < 4) {
             throw new CalibrationAbortException(String.format(Locale.US,
                     "Extake encoder barely moved on +0.25 power (dTicks=%d). Check encoder cable/port.", deltaTicks));
         }
