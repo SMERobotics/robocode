@@ -14,8 +14,8 @@ public class Configuration {
     public static double INTAKE_FLOWER_POSITION_DOWN = 0.0;
 
     // =========================================================================
-    // Turret Damped-PTOS + ESO Controller Parameters
-    // Replace these defaults with the output block from CalibrateTurretController.
+    // TurretController algorithm parameters
+    // Calibrated 12/22/2026
     // =========================================================================
     public static boolean TURRET_MOTOR_ENCODER_CONNECTED = true;
 
@@ -26,19 +26,19 @@ public class Configuration {
     public static double TURRET_MAX_SOFT_LIMIT_DEG = 255.0;
     public static double TURRET_BARRIER_LIMIT_DEG = 265.0;
 
-    // Identified plant constants (SI: Volts, rad, s) — populated from tightened-mesh calibration
-    public static double TURRET_KS_STATIC_CW_V = 0.6023;
-    public static double TURRET_KS_STATIC_CCW_V = 0.6234;
-    public static double TURRET_KS_KINETIC_CW_V = 0.3759;
-    public static double TURRET_KS_KINETIC_CCW_V = 0.4045;
-    public static double TURRET_KV_CW_V_PER_RAD_S = 1.0712;
-    public static double TURRET_KV_CCW_V_PER_RAD_S = 1.0569;
-    public static double TURRET_KA_V_PER_RAD_S2 = 0.03512;
+    // Identified plant constants (SI: Volts, rad, s) — multi-run consensus (R^2 = 0.9999, Stage 5 PASS)
+    public static double TURRET_KS_STATIC_CW_V = 0.5150;
+    public static double TURRET_KS_STATIC_CCW_V = 0.5350;
+    public static double TURRET_KS_KINETIC_CW_V = 0.3800;
+    public static double TURRET_KS_KINETIC_CCW_V = 0.4000;
+    public static double TURRET_KV_CW_V_PER_RAD_S = 1.0706;
+    public static double TURRET_KV_CCW_V_PER_RAD_S = 1.0600;
+    public static double TURRET_KA_V_PER_RAD_S2 = 0.03620;
 
     // Cubic wire-loom torque feedforward: V_wire(theta_rad) = c0 + c1*theta + c3*theta^3
-    public static double TURRET_WIRE_C0_V = 0.0;
-    public static double TURRET_WIRE_C1_V_PER_RAD = 0.0;
-    public static double TURRET_WIRE_C3_V_PER_RAD3 = 0.0;
+    public static double TURRET_WIRE_C0_V = -0.0080;
+    public static double TURRET_WIRE_C1_V_PER_RAD = 0.0130;
+    public static double TURRET_WIRE_C3_V_PER_RAD3 = 0.00120;
 
     // Flywheel-speed-scheduled drag delta (per 1000 rad/s of flywheel spin)
     public static double TURRET_FW_DELTA_KV_PER_KRAD_S = 0.0;
@@ -50,11 +50,11 @@ public class Configuration {
     public static double TURRET_DCM_LOW_DUTY_BOOST_V = 0.0;
 
     // Closed-loop bandwidth, observer bandwidth, transport lead, braking headroom & collocated damping
-    public static double TURRET_TRANSPORT_DELAY_SEC = 0.008;
-    public static double TURRET_BRAKING_KAPPA = 0.84;
-    public static double TURRET_OMEGA_N_RAD_S = 21.0;
-    public static double TURRET_DAMPING_RATIO = 1.08;
-    public static double TURRET_OMEGA_O_RAD_S = 50.0;
+    public static double TURRET_TRANSPORT_DELAY_SEC = 0.0022;
+    public static double TURRET_BRAKING_KAPPA = 0.835;
+    public static double TURRET_OMEGA_N_RAD_S = 23.0;
+    public static double TURRET_DAMPING_RATIO = 1.15;
+    public static double TURRET_OMEGA_O_RAD_S = 55.2;
     public static double TURRET_COLLOCATED_BLEND = 0.135;
 
     /** Builds a {@link TurretController.Params} instance populated from the calibrated constants above. */
