@@ -12,6 +12,7 @@ import org.technodot.ftc.twentysix.robocore.DeviceExtake;
 import org.technodot.ftc.twentysix.robocore.DeviceIntake;
 import org.technodot.ftc.twentysix.robocore.DeviceTransfer;
 import org.technodot.ftc.twentysix.robocore.DeviceTurret;
+import org.technodot.ftc.twentysix.robocore.DeviceVoltage;
 
 import java.util.Arrays;
 import java.util.List;
@@ -39,7 +40,7 @@ public class BaboOS extends OpMode {
         lynxModules = hardwareMap.getAll(LynxModule.class);
         lynxModules.forEach(l -> l.setBulkCachingMode(LynxModule.BulkCachingMode.MANUAL));
 
-        devices = Arrays.asList(new DeviceDrive(), new DeviceIntake(), new DeviceTransfer(), new DeviceExtake(), new DeviceTurret(), new DeviceEncoder());
+        devices = Arrays.asList(new DeviceDrive(), new DeviceIntake(), new DeviceTransfer(), new DeviceExtake(), new DeviceTurret(), new DeviceEncoder(), new DeviceVoltage());
         devices.forEach((d) -> d.setup(hardwareMap, telemetry, alliance));
 
         beginStage(Device::init);
