@@ -102,7 +102,7 @@ public class Configuration {
     public static double EXTAKE_TICKS_PER_REV = 28.0;
 
     // Stage 1: Electrical-free FLOAT coast-down drag ratios (rad/s^2, 1/s, 1/rad)
-    public static double EXTAKE_COAST_C0_RAD_S2 = 42.750;
+    public static double EXTAKE_COAST_C0_RAD_S2 = 43.300;
     public static double EXTAKE_COAST_C1_PER_SEC = 0.0900;
     public static double EXTAKE_COAST_C2_PER_RAD = 0.0;
 
@@ -125,14 +125,14 @@ public class Configuration {
     public static double EXTAKE_MAX_ACCEL_CURRENT_A = 14.0;
     public static double EXTAKE_MAX_BRAKE_CURRENT_A = 0.0;
     public static double EXTAKE_BULK_JITTER_SEC = 0.00026;
-    public static double EXTAKE_HALL_NOISE_RAD = 0.019;
+    public static double EXTAKE_HALL_NOISE_RAD = 0.020;
 
     // Stage 4: Adaptive-Q EKF, Scalar-DARE LQR & hysteretic switching thresholds
     public static double EXTAKE_Q_VEL_QUIET = 25.0;
     public static double EXTAKE_Q_DIST_QUIET = 120.0;
     public static double EXTAKE_Q_VEL_IMPACT = 1_500.0;
     public static double EXTAKE_LQR_QE = 1.0;
-    public static double EXTAKE_LQR_RU = 23.0;
+    public static double EXTAKE_LQR_RU = 22.5;
     public static double EXTAKE_LANDING_POLE = 0.18;
     public static double EXTAKE_OVERSHOOT_GUARD_RAD_S = 1.15;
     public static double EXTAKE_HOLD_ENTER_RAD_S = 3.0;

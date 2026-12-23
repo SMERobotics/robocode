@@ -212,6 +212,7 @@ public class ExtakeController {
     // Hysteretic mode machine & readiness gate
     private boolean inHoldMode = false;
     private boolean inBrakeMode = false;
+    private double holdEntryBlankTimerSec = 0.0;
     private double readyDwellAccumSec = 0.0;
     private double prevVelHatRadS = 0.0;
     private double estAccelRadS2 = 0.0;
@@ -296,6 +297,7 @@ public class ExtakeController {
 
         inHoldMode = false;
         inBrakeMode = false;
+        holdEntryBlankTimerSec = 0.0;
         readyDwellAccumSec = 0.0;
 
         mode = Mode.UNINITIALIZED;
@@ -405,6 +407,7 @@ public class ExtakeController {
         if (targetVelRadS <= IDLE_TARGET_EPS_RAD_S) {
             inHoldMode = false;
             inBrakeMode = false;
+            holdEntryBlankTimerSec = 0.0;
             readyDwellAccumSec = 0.0;
             shotBoostDelayTimerSec = 0.0;
             shotBoostTimerSec = 0.0;
@@ -484,14 +487,19 @@ public class ExtakeController {
             inHoldMode = false;
         }
 
-        // Update hold latch
+        // Update hold latch: during a confirmed/armed ball impact, drop out of soft LQR hold
+        // as soon as speed dips > ~25 ticks/s so even light/pre-boosted balls get full u=1.0
+        // Pontryagin recovery instead of crawling back on kLqr.
+        double ballRecoveryExit = Math.max(holdEnter * 1.6, 5.5);
         if (!inBrakeMode) {
             if (inHoldMode) {
-                if (Math.abs(errLead) > holdExit) {
+                if (Math.abs(errLead) > holdExit
+                        || (impactTimerSec > 0.0 && errLead > ballRecoveryExit)) {
                     inHoldMode = false;
                 }
             } else if (Math.abs(errLead) <= holdEnter) {
                 inHoldMode = true;
+                holdEntryBlankTimerSec = 0.14;
             }
         }
 
@@ -737,10 +745,15 @@ public class ExtakeController {
         // Unexpected ball-impact detection via one-sided Page CUSUM + consecutive lag streak.
         // Unlike a single-sample chi-square test (which false-triggers every ~2 s on pure 3-sigma
         // Gaussian quantization/USB jitter), requiring >= 2 consecutive negative position lags AND
-        // cumulative excess lag eliminates false triggers while catching true ball drops in ~15-25 ms!
+        // cumulative excess lag (after a 140 ms post-landing settle blanking window) eliminates
+        // false triggers on SLEW_UP -> HOLD_LQG DCM transitions while catching real balls in ~15-25 ms!
+        if (holdEntryBlankTimerSec > 0.0) {
+            holdEntryBlankTimerSec = Math.max(0.0, holdEntryBlankTimerSec - dt);
+        }
         double zNorm = innov / Math.sqrt(sVar);
         boolean canDetectImpact = (inHoldMode || mode == Mode.BALL_RECOVERY)
                 && !delayedCoast
+                && (holdEntryBlankTimerSec <= 0.0)
                 && (targetVelRadS > IDLE_TARGET_EPS_RAD_S)
                 && (velPred > 50.0)
                 && (transientGateTicks == 0);
@@ -750,13 +763,13 @@ public class ExtakeController {
             } else {
                 negInnovStreak = 0;
             }
-            impactCusum = Math.max(0.0, impactCusum + (-zNorm - 1.25));
+            impactCusum = Math.max(0.0, impactCusum + (-zNorm - 1.35));
         } else {
             negInnovStreak = 0;
             impactCusum = 0.0;
         }
 
-        double cusumThreshold = Math.max(4.2, 0.52 * params.impactNisThreshold);
+        double cusumThreshold = Math.max(5.0, 0.56 * params.impactNisThreshold);
         boolean negativeImpact = canDetectImpact
                 && (negInnovStreak >= 2)
                 && (impactCusum >= cusumThreshold);
