@@ -97,52 +97,53 @@ public class Configuration {
 
     // =========================================================================
     // Extake Time-Optimal + CCM/DCM + Adaptive-Q EKF Controller Parameters
-    // Seeded with first-pass measured robot constants; replace after re-running CalibrateExtakeController.
+    // Calibrated from live robot run via CalibrateExtakeController (Page 1-4 verified).
     // =========================================================================
     public static double EXTAKE_TICKS_PER_REV = 28.0;
 
     // Stage 1: Electrical-free FLOAT coast-down drag ratios (rad/s^2, 1/s, 1/rad)
-    public static double EXTAKE_COAST_C0_RAD_S2 = 43.130;
-    public static double EXTAKE_COAST_C1_PER_SEC = 0.0904;
+    public static double EXTAKE_COAST_C0_RAD_S2 = 43.780;
+    public static double EXTAKE_COAST_C1_PER_SEC = 0.0977;
     public static double EXTAKE_COAST_C2_PER_RAD = 0.0;
 
     // Stage 2A: Pure-CCM electrical & inertial constants (SI: V, rad, s, Ohm)
-    public static double EXTAKE_KA_V_PER_RAD_S2 = 0.04582;
+    public static double EXTAKE_KA_V_PER_RAD_S2 = 0.04446;
     public static double EXTAKE_KE_V_PER_RAD_S = 0.01898;
-    public static double EXTAKE_VBRUSH_V = 0.973;
-    public static double EXTAKE_ARMATURE_OHM = 1.13;
-    public static double EXTAKE_BATTERY_OHM = 0.152;
+    public static double EXTAKE_VBRUSH_V = 1.011;
+    public static double EXTAKE_ARMATURE_OHM = 1.11;
+    public static double EXTAKE_BATTERY_OHM = 0.163;
 
     // Stage 2B & 3A: VNH5050 CCM/DCM actuator & braking model (0 A brake = belt-safe FLOAT coast!)
-    public static double EXTAKE_DCM_GAMMA = 1.6278;
+    public static double EXTAKE_DCM_GAMMA = 1.5981;
     public static double EXTAKE_DIODE_DROP_V = 0.40;
     public static boolean EXTAKE_DCM_FAST_DECAY = false;
-    public static double EXTAKE_REV_BRAKE_DIODE_V = 0.0;
+    public static double EXTAKE_REV_BRAKE_DIODE_V = 0.90;
 
     // Timing, current caps & empirical 28-CPR noise model
-    public static double EXTAKE_TRANSPORT_DELAY_SEC = 0.0088;
+    public static double EXTAKE_TRANSPORT_DELAY_SEC = 0.0053;
     public static double EXTAKE_MAX_ACCEL_CURRENT_A = 14.0;
     public static double EXTAKE_MAX_BRAKE_CURRENT_A = 0.0;
-    public static double EXTAKE_BULK_JITTER_SEC = 0.00034;
-    public static double EXTAKE_HALL_NOISE_RAD = 0.025;
+    public static double EXTAKE_BULK_JITTER_SEC = 0.00026;
+    public static double EXTAKE_HALL_NOISE_RAD = 0.018;
 
     // Stage 4: Adaptive-Q EKF, Scalar-DARE LQR & hysteretic switching thresholds
     public static double EXTAKE_Q_VEL_QUIET = 25.0;
     public static double EXTAKE_Q_DIST_QUIET = 120.0;
-    public static double EXTAKE_Q_VEL_IMPACT = 3_500.0;
+    public static double EXTAKE_Q_VEL_IMPACT = 1_500.0;
     public static double EXTAKE_LQR_QE = 1.0;
-    public static double EXTAKE_LQR_RU = 27.0;
+    public static double EXTAKE_LQR_RU = 25.52;
     public static double EXTAKE_LANDING_POLE = 0.18;
-    public static double EXTAKE_OVERSHOOT_GUARD_RAD_S = 1.5;
-    public static double EXTAKE_HOLD_ENTER_RAD_S = 3.2;
+    public static double EXTAKE_OVERSHOOT_GUARD_RAD_S = 1.15;
+    public static double EXTAKE_HOLD_ENTER_RAD_S = 3.0;
     public static double EXTAKE_HOLD_EXIT_RAD_S = 14.0;
-    public static double EXTAKE_BRAKE_ENGAGE_RAD_S = 18.0;
-    public static double EXTAKE_BRAKE_RELEASE_RAD_S = 5.0;
+    public static double EXTAKE_BRAKE_ENGAGE_RAD_S = 21.0;
+    public static double EXTAKE_BRAKE_RELEASE_RAD_S = 7.4;
 
     // Stage 3B & 5: Optional turret gyroscopic drag & transfer shot-feed preview
     public static double EXTAKE_TURRET_DELTA_DRAG_PER_RAD_S = 0.0;
     public static double EXTAKE_SHOT_FEED_BOOST_V = 0.0;
     public static double EXTAKE_SHOT_FEED_PULSE_SEC = 0.030;
+    public static double EXTAKE_SHOT_FEED_DELAY_SEC = 0.0;
 
     /** Builds an {@link ExtakeController.Params} instance populated from the calibrated constants above. */
     public static ExtakeController.Params buildExtakeParams() {
@@ -185,6 +186,7 @@ public class Configuration {
         p.turretDeltaDragPerRadS = EXTAKE_TURRET_DELTA_DRAG_PER_RAD_S;
         p.shotFeedBoostVolts = EXTAKE_SHOT_FEED_BOOST_V;
         p.shotFeedPulseSec = EXTAKE_SHOT_FEED_PULSE_SEC;
+        p.shotFeedDelaySec = EXTAKE_SHOT_FEED_DELAY_SEC;
         return p;
     }
 }

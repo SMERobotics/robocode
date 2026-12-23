@@ -20,6 +20,7 @@ import org.technodot.ftc.twentysix.roboctrl.ExtakeController;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 
@@ -57,17 +58,27 @@ public class CalibrateExtakeController extends LinearOpMode {
     private static final double MIN_SAFE_VOLTAGE = 8.0;
     private static final long VOLTAGE_CACHE_NS = 25_000_000L; // 40 Hz
 
+    private enum Stage5Mode {
+        SKIPPED,
+        FULL_THEN_AUTO_SHOTS,
+        SHOTS_ONLY
+    }
+
     // Pre-start configurable options
-    private boolean runInteractiveBallStage = false;
+    private Stage5Mode stage5Mode = Stage5Mode.SKIPPED;
     private boolean runTurretCouplingStage = false;
     private int verifyTargetTicksPerSec = 1300;
     private double maxBrakeCurrentAmps = 0.0; // 0 A = belt-safe FLOAT coast (zero belt skip!)
+    private double intakeFeedPower = 0.85;
     private boolean quickWarmup = false;
 
     // Hardware references
     private List<LynxModule> lynxModules;
     private VoltageSensor voltageSensor;
     private DcMotorEx motorExtake;
+    private DcMotorEx motorIntakeLeft;
+    private DcMotorEx motorIntakeRight;
+    private Servo servoIntake;
     private Servo servoTransfer;
     private DcMotorEx motorTurret;
     private DeviceEncoder deviceEncoder;
@@ -82,6 +93,19 @@ public class CalibrateExtakeController extends LinearOpMode {
             initializeHardware();
             waitForStartWithMenu();
             if (!opModeIsActive()) return;
+
+            // Fast path: SHOTS_ONLY skips Stages 0-4 and tunes Stage 5 directly using Configuration.java!
+            if (stage5Mode == Stage5Mode.SHOTS_ONLY) {
+                ExtakeController.Params cfgParams = Configuration.buildExtakeParams();
+                ShotTuneResult shotTune = runStage5AutonomousShotTuning(cfgParams, false);
+                stopAllMotors();
+                if (!opModeIsActive()) return;
+
+                String shotSnippet = CalibrationMath.formatShotOnlySnippet(cfgParams, shotTune);
+                RobotLog.ii(TAG, "\n" + shotSnippet);
+                displayShotOnlyResultsUntilExit(cfgParams, shotTune);
+                return;
+            }
 
             // Stage 0: Polarity, warm-up, rest V_oc, and bulk-loop cadence
             Stage0Result stage0 = runStage0SanityAndWarmup();
@@ -120,13 +144,15 @@ public class CalibrateExtakeController extends LinearOpMode {
             VerifySummary verify = runStage4LiveVerification(result);
             if (!opModeIsActive()) return;
 
-            // Stage 5 (optional): Interactive ball-shot tuning via servoTransfer
-            ShotTuneResult shotTune = runInteractiveBallStage
-                    ? runStage5InteractiveShotTuning(result.params)
+            // Stage 5 (optional): Fully autonomous pre-loaded burst ball-shot tuning
+            ShotTuneResult shotTune = (stage5Mode == Stage5Mode.FULL_THEN_AUTO_SHOTS)
+                    ? runStage5AutonomousShotTuning(result.params, true)
                     : ShotTuneResult.disabled();
             if (shotTune.enabled) {
                 result.params.shotFeedBoostVolts = shotTune.shotFeedBoostVolts;
                 result.params.shotFeedPulseSec = shotTune.shotFeedPulseSec;
+                result.params.shotFeedDelaySec = shotTune.shotFeedDelaySec;
+                result.params.qVelImpactRadS2PerS = shotTune.recommendedQVelImpact;
             }
 
             stopAllMotors();
@@ -185,6 +211,36 @@ public class CalibrateExtakeController extends LinearOpMode {
         motorExtake.setMode(DcMotor.RunMode.RUN_WITHOUT_ENCODER);
         motorExtake.setPower(0.0);
 
+        motorIntakeLeft = null;
+        try {
+            motorIntakeLeft = hardwareMap.get(DcMotorEx.class, "motorIntakeLeft");
+            motorIntakeLeft.setDirection(DcMotorEx.Direction.REVERSE);
+            motorIntakeLeft.setZeroPowerBehavior(DcMotor.ZeroPowerBehavior.FLOAT);
+            motorIntakeLeft.setMode(DcMotor.RunMode.RUN_WITHOUT_ENCODER);
+            motorIntakeLeft.setPower(0.0);
+        } catch (Exception ignored) {
+            motorIntakeLeft = null;
+        }
+
+        motorIntakeRight = null;
+        try {
+            motorIntakeRight = hardwareMap.get(DcMotorEx.class, "motorIntakeRight");
+            motorIntakeRight.setDirection(DcMotorEx.Direction.REVERSE);
+            motorIntakeRight.setZeroPowerBehavior(DcMotor.ZeroPowerBehavior.FLOAT);
+            motorIntakeRight.setMode(DcMotor.RunMode.RUN_WITHOUT_ENCODER);
+            motorIntakeRight.setPower(0.0);
+        } catch (Exception ignored) {
+            motorIntakeRight = null;
+        }
+
+        servoIntake = null;
+        try {
+            servoIntake = hardwareMap.get(Servo.class, "servoIntake");
+            servoIntake.setPosition(Configuration.INTAKE_FLOWER_POSITION_UP);
+        } catch (Exception ignored) {
+            servoIntake = null;
+        }
+
         servoTransfer = null;
         try {
             servoTransfer = hardwareMap.get(Servo.class, "servoTransfer");
@@ -214,11 +270,17 @@ public class CalibrateExtakeController extends LinearOpMode {
         boolean prevB = false;
         boolean prevUp = false;
         boolean prevDown = false;
+        boolean prevLeft = false;
+        boolean prevRight = false;
         boolean prevLb = false;
         boolean prevRb = false;
 
         while (!isStarted() && !isStopRequested()) {
-            if (gamepad1.x && !prevX) runInteractiveBallStage = !runInteractiveBallStage;
+            if (gamepad1.x && !prevX) {
+                if (stage5Mode == Stage5Mode.SKIPPED) stage5Mode = Stage5Mode.SHOTS_ONLY;
+                else if (stage5Mode == Stage5Mode.SHOTS_ONLY) stage5Mode = Stage5Mode.FULL_THEN_AUTO_SHOTS;
+                else stage5Mode = Stage5Mode.SKIPPED;
+            }
             if (gamepad1.y && !prevY) runTurretCouplingStage = !runTurretCouplingStage;
             if (gamepad1.b && !prevB) quickWarmup = !quickWarmup;
             if (gamepad1.dpad_up && !prevUp) {
@@ -226,6 +288,12 @@ public class CalibrateExtakeController extends LinearOpMode {
             }
             if (gamepad1.dpad_down && !prevDown) {
                 verifyTargetTicksPerSec = Math.max(800, verifyTargetTicksPerSec - 100);
+            }
+            if (gamepad1.dpad_right && !prevRight) {
+                intakeFeedPower = Math.min(1.00, Math.round((intakeFeedPower + 0.05) * 100.0) / 100.0);
+            }
+            if (gamepad1.dpad_left && !prevLeft) {
+                intakeFeedPower = Math.max(0.45, Math.round((intakeFeedPower - 0.05) * 100.0) / 100.0);
             }
             if (gamepad1.right_bumper && !prevRb) {
                 if (maxBrakeCurrentAmps <= 0.0) {
@@ -247,26 +315,51 @@ public class CalibrateExtakeController extends LinearOpMode {
             prevB = gamepad1.b;
             prevUp = gamepad1.dpad_up;
             prevDown = gamepad1.dpad_down;
+            prevLeft = gamepad1.dpad_left;
+            prevRight = gamepad1.dpad_right;
             prevLb = gamepad1.left_bumper;
             prevRb = gamepad1.right_bumper;
 
             clearHubCaches();
             restVocVolts = readVoltage(true);
 
-            telemetry.addData("Status", "READY (empty chute! clear flywheel!)");
+            boolean shotsOnly = (stage5Mode == Stage5Mode.SHOTS_ONLY);
+            boolean feedHwOk = (servoTransfer != null) && (motorIntakeLeft != null || motorIntakeRight != null);
+
+            telemetry.addData("Status", shotsOnly
+                    ? "SHOTS ONLY: Pre-load 1-3 balls behind closed gate!"
+                    : "FULL CAL: Empty chute! Clear flywheel!");
             telemetry.addData("Battery V_oc", "%.2f V | Raw Ticks=%d",
                     restVocVolts, motorExtake.getCurrentPosition());
             telemetry.addLine("----------------------------------------");
-            telemetry.addData("Verify Target [U/D]", "%d ticks/s (%.0f RPM, auto-capped to 80%% max)",
+            String stage5Label;
+            if (stage5Mode == Stage5Mode.SKIPPED) {
+                stage5Label = "SKIPPED (Stages 0-4 only)";
+            } else if (stage5Mode == Stage5Mode.SHOTS_ONLY) {
+                stage5Label = feedHwOk ? "SHOTS ONLY (auto-burst using Config!)" : "SHOTS ONLY (MISSING FEED HW!)";
+            } else {
+                stage5Label = feedHwOk ? "FULL + AUTO SHOTS (pauses to load)" : "FULL + SHOTS (MISSING FEED HW!)";
+            }
+            telemetry.addData("Stage 5 Mode [X]", stage5Label);
+            telemetry.addData("Target Speed [U/D]", "%d ticks/s (%.0f RPM)",
                     verifyTargetTicksPerSec, (verifyTargetTicksPerSec / TICKS_PER_REV) * 60.0);
-            telemetry.addData("Brake Mode [LB/RB]", maxBrakeCurrentAmps <= 0.0
-                    ? "FLOAT COAST ONLY (0 A - belt-safe)"
-                    : String.format(Locale.US, "ACTIVE PLUGGING (%.1f A - direct shaft only!)", maxBrakeCurrentAmps));
-            telemetry.addData("Warmup [B]", quickWarmup ? "QUICK (5 s)" : "NORMAL (15 s)");
-            telemetry.addData("Stage 3B Turret [Y]", runTurretCouplingStage ? "ENABLED" : "SKIPPED");
-            telemetry.addData("Stage 5 Shots [X]", (runInteractiveBallStage && servoTransfer != null)
-                    ? "ENABLED (interactive)" : (runInteractiveBallStage ? "NO SERVO!" : "SKIPPED"));
-            telemetry.addLine("Press START to begin autonomous calibration.");
+            if (stage5Mode != Stage5Mode.SKIPPED) {
+                telemetry.addData("Intake Feed [L/R]", "%.0f%% power (gate=%s intake=%s)",
+                        intakeFeedPower * 100.0,
+                        servoTransfer != null ? "OK" : "NONE",
+                        (motorIntakeLeft != null && motorIntakeRight != null) ? "L+R"
+                                : ((motorIntakeLeft != null || motorIntakeRight != null) ? "1-MOTOR" : "NONE"));
+            }
+            if (!shotsOnly) {
+                telemetry.addData("Brake Mode [LB/RB]", maxBrakeCurrentAmps <= 0.0
+                        ? "FLOAT COAST ONLY (0 A - belt-safe)"
+                        : String.format(Locale.US, "ACTIVE PLUGGING (%.1f A - direct shaft only!)", maxBrakeCurrentAmps));
+                telemetry.addData("Warmup [B]", quickWarmup ? "QUICK (5 s)" : "NORMAL (15 s)");
+                telemetry.addData("Stage 3B Turret [Y]", runTurretCouplingStage ? "ENABLED" : "SKIPPED");
+            }
+            telemetry.addLine(shotsOnly
+                    ? "Pre-load balls & aim shooter safely, then press START."
+                    : "Press START to begin autonomous calibration.");
             telemetry.update();
             sleep(30);
         }
@@ -960,112 +1053,346 @@ public class CalibrateExtakeController extends LinearOpMode {
     }
 
     // =========================================================================
-    // Stage 5 (Optional): Interactive Ball-Shot Tuning via servoTransfer
+    // Stage 5 (Optional): Fully Autonomous Pre-Loaded Burst Ball-Shot Tuning
     // =========================================================================
-    private ShotTuneResult runStage5InteractiveShotTuning(ExtakeController.Params params) {
+    private ShotTuneResult runStage5AutonomousShotTuning(
+            ExtakeController.Params baseParams, boolean pauseToLoadFirst
+    ) {
         if (servoTransfer == null) {
             return ShotTuneResult.disabled();
         }
 
-        ExtakeController ctrl = new ExtakeController(params);
-        ctrl.setTargetVelocityTicksPerSec(verifyTargetTicksPerSec);
-        servoTransfer.setPosition(Configuration.INTAKE_TRANSFER_POSITION_CLOSED);
+        stopAllMotors();
+        if (servoIntake != null) {
+            servoIntake.setPosition(Configuration.INTAKE_FLOWER_POSITION_UP);
+        }
 
-        List<Double> drops = new ArrayList<>();
-        List<Double> recoveries = new ArrayList<>();
-        List<Double> overshoots = new ArrayList<>();
+        // If running at the end of a full calibration, stop flywheel safely so user can load balls
+        if (pauseToLoadFirst) {
+            waitUntilFlywheelStopped("Stage 5: Coasting flywheel to safe stop");
+            boolean prevA = gamepad1.a;
+            boolean prevB = gamepad1.b;
+            while (opModeIsActive()) {
+                if (gamepad1.a && !prevA) break;
+                if (gamepad1.b && !prevB) return ShotTuneResult.disabled();
+                prevA = gamepad1.a;
+                prevB = gamepad1.b;
+
+                telemetry.addData("Phase", "Stage 5: SAFE LOAD PAUSE (flywheel stopped)");
+                telemetry.addLine("Load 1-3 balls behind closed transfer gate.");
+                telemetry.addLine("Aim shooter safely, then:");
+                telemetry.addLine("  [A] Start Autonomous Burst   |   [B] Skip Stage 5");
+                telemetry.update();
+                sleep(30);
+            }
+            if (!opModeIsActive()) return ShotTuneResult.disabled();
+        }
+
+        double vNow = readVoltage(true);
+        double maxAchTicksS = ExtakeController.estimateMaxSpeedRadPerSec(vNow, baseParams) / RAD_PER_TICK;
+        double shotTarget = Math.round(Range.clip(
+                Math.min(verifyTargetTicksPerSec, 0.84 * maxAchTicksS),
+                700.0, 2200.0) / 50.0) * 50.0;
+
+        // Burst 1: Baseline autonomous burst (boost = 0 V) to measure pure ball physics & feed latency
+        ExtakeController.Params baselineParams = baseParams.copy();
+        baselineParams.shotFeedBoostVolts = 0.0;
+        baselineParams.shotFeedDelaySec = 0.0;
+        List<ShotRecord> baselineShots = executeAutonomousShotBurst(
+                baselineParams, shotTarget, "Stage 5 (Baseline Burst)");
+        stopAllMotors();
+
+        if (baselineShots.isEmpty() || !opModeIsActive()) {
+            return ShotTuneResult.disabled();
+        }
+
+        ShotTuneResult initialFit = CalibrationMath.synthesizeShotTuning(
+                baselineShots, baseParams, Collections.emptyList());
+
+        // Optional Burst 2: Let user reload 1-3 balls to live-verify the synthesized boost vs baseline!
+        waitUntilFlywheelStopped("Stage 5: Coasting before optional verify burst");
+        boolean runVerifyBurst = false;
+        boolean prevA = gamepad1.a;
+        boolean prevB = gamepad1.b;
+        while (opModeIsActive()) {
+            if (gamepad1.a && !prevA) {
+                runVerifyBurst = true;
+                break;
+            }
+            if (gamepad1.b && !prevB) {
+                break;
+            }
+            prevA = gamepad1.a;
+            prevB = gamepad1.b;
+
+            telemetry.addData("Stage 5 Baseline Done", "%d shots @ %.0f ticks/s",
+                    initialFit.shotCount, shotTarget);
+            telemetry.addData("Drop / Recovery", "%.0f ticks/s | %.0f ms (os=%.0f t/s)",
+                    initialFit.meanDropTicksS, initialFit.meanRecoverySec * 1000.0,
+                    initialFit.maxPostShotOvershootTicksS);
+            telemetry.addData("Feed Delay / Contact", "%.0f ms (±%.0f ms) | %.0f ms",
+                    initialFit.meanFeedDelaySec * 1000.0, initialFit.feedDelayStdSec * 1000.0,
+                    initialFit.shotFeedPulseSec * 1000.0);
+            telemetry.addData("Synthesized Boost", initialFit.feedTimingConsistent
+                    ? String.format(Locale.US, "+%.2f V @ %.0f ms for %.0f ms (Qimp=%.0f)",
+                    initialFit.shotFeedBoostVolts, initialFit.shotFeedDelaySec * 1000.0,
+                    initialFit.shotFeedPulseSec * 1000.0, initialFit.recommendedQVelImpact)
+                    : String.format(Locale.US, "0.00 V (feed jitter > 45ms -> reactive Qimp=%.0f)",
+                    initialFit.recommendedQVelImpact));
+            telemetry.addLine("----------------------------------------");
+            telemetry.addLine("[A] Reload 1-3 balls & Verify Tuned Boost   |   [B] Finish");
+            telemetry.update();
+            sleep(30);
+        }
+
+        List<ShotRecord> verifyShots = Collections.emptyList();
+        if (runVerifyBurst && opModeIsActive()) {
+            ExtakeController.Params tunedParams = baseParams.copy();
+            tunedParams.shotFeedBoostVolts = initialFit.shotFeedBoostVolts;
+            tunedParams.shotFeedPulseSec = initialFit.shotFeedPulseSec;
+            tunedParams.shotFeedDelaySec = initialFit.shotFeedDelaySec;
+            tunedParams.qVelImpactRadS2PerS = initialFit.recommendedQVelImpact;
+            verifyShots = executeAutonomousShotBurst(
+                    tunedParams, shotTarget, "Stage 5 (Verify Tuned Burst)");
+            stopAllMotors();
+        }
+
+        ShotTuneResult finalFit = CalibrationMath.synthesizeShotTuning(baselineShots, baseParams, verifyShots);
+        baseParams.shotFeedBoostVolts = finalFit.shotFeedBoostVolts;
+        baseParams.shotFeedPulseSec = finalFit.shotFeedPulseSec;
+        baseParams.shotFeedDelaySec = finalFit.shotFeedDelaySec;
+        baseParams.qVelImpactRadS2PerS = finalFit.recommendedQVelImpact;
+        return finalFit;
+    }
+
+    /**
+     * Autonomously spins up the flywheel, feeds pre-loaded balls one-by-one using intake +
+     * {@code servoTransfer}, singulates each ball by closing the gate the instant flywheel impact
+     * is detected, waits for clean recovery, and auto-terminates when the chute is empty.
+     */
+    private List<ShotRecord> executeAutonomousShotBurst(
+            ExtakeController.Params params, double targetTicksS, String phaseLabel
+    ) {
+        final double IMPACT_DROP_THRESHOLD_TICKS_S = 22.0;
+        final double MIN_LOG_DROP_TICKS_S = 25.0;
+        final double EMPTY_CHUTE_TIMEOUT_SEC = 2.20;
+        final int MAX_SHOTS_PER_BURST = 6;
+
+        ExtakeController ctrl = new ExtakeController(params);
+        ctrl.setTargetVelocityTicksPerSec(targetTicksS);
+        servoTransfer.setPosition(Configuration.INTAKE_TRANSFER_POSITION_CLOSED);
+        setIntakePower(0.0);
+        if (servoIntake != null) {
+            servoIntake.setPosition(Configuration.INTAKE_FLOWER_POSITION_UP);
+        }
+
+        List<ShotRecord> records = new ArrayList<>();
+        // 0 = SPIN_UP_SETTLE, 1 = FEEDING_BALL, 2 = TRACKING_RECOVERY
+        int state = 0;
 
         ElapsedTime timer = new ElapsedTime();
-        double prevSec = 0.0;
-        boolean prevA = false;
-        boolean prevB = false;
-        boolean transferOpen = false;
-        double transferCloseAt = -1.0;
+        long prevNs = 0L;
+        double stateEnterSec = 0.0;
+        double settleAccumSec = 0.0;
+        double baselineVelSum = 0.0;
+        int baselineVelCount = 0;
+        double baselineVelTicksS = targetTicksS;
 
-        boolean trackingShot = false;
-        double shotStartSec = 0.0;
-        double minVelDuringShot = verifyTargetTicksPerSec;
-        double maxVelAfterShot = verifyTargetTicksPerSec;
+        double feedOpenSec = 0.0;
+        double contactSec = 0.0;
+        double minVelTicksS = targetTicksS;
+        double troughSec = 0.0;
         double recoverySec = Double.NaN;
+        double maxPostVelTicksS = targetTicksS;
+        double recoverDwellSec = 0.0;
+
+        boolean prevB = gamepad1.b;
         double lastTelem = -1.0;
 
         while (opModeIsActive()) {
             clearHubCaches();
             int ticks = motorExtake.getCurrentPosition();
+            long nowNs = System.nanoTime();
             double now = timer.seconds();
-            double dt = (prevSec <= 0.0) ? 0.004 : Math.max(0.001, now - prevSec);
-            prevSec = now;
+            double dt = (prevNs == 0L) ? 0.004 : Math.max(0.001, (nowNs - prevNs) * 1e-9);
+            prevNs = nowNs;
 
             if (gamepad1.b && !prevB) break;
-            if (gamepad1.a && !prevA && !transferOpen && ctrl.isAtTarget()) {
-                transferOpen = true;
-                transferCloseAt = now + 0.25;
-                servoTransfer.setPosition(Configuration.INTAKE_TRANSFER_POSITION_OPEN);
-                trackingShot = true;
-                shotStartSec = now;
-                minVelDuringShot = verifyTargetTicksPerSec;
-                maxVelAfterShot = verifyTargetTicksPerSec;
-                recoverySec = Double.NaN;
-            }
-            prevA = gamepad1.a;
             prevB = gamepad1.b;
 
-            if (transferOpen && now >= transferCloseAt) {
-                transferOpen = false;
-                servoTransfer.setPosition(Configuration.INTAKE_TRANSFER_POSITION_CLOSED);
-            }
-
+            boolean transferOpen = (state == 1);
             double vBus = readVoltage(false);
-            double adcAge = Math.max(0.0, (System.nanoTime() - lastVoltageReadNs) * 1e-9);
+            checkVoltageOrAbort(vBus);
+            double adcAge = Math.max(0.0, (nowNs - lastVoltageReadNs) * 1e-9);
             double u = ctrl.update(ticks, vBus, adcAge, 0.0, 0.0, transferOpen, dt);
             motorExtake.setPower(u);
 
-            double vel = ctrl.getEstimatedVelocityTicksPerSec();
-            if (trackingShot) {
-                minVelDuringShot = Math.min(minVelDuringShot, vel);
-                double dropSoFar = verifyTargetTicksPerSec - minVelDuringShot;
-                if (dropSoFar > 35.0) {
-                    if (Double.isNaN(recoverySec) && vel >= verifyTargetTicksPerSec - 25.0) {
-                        recoverySec = now - shotStartSec;
+            double estVel = ctrl.getEstimatedVelocityTicksPerSec();
+
+            if (state == 0) {
+                // SPIN_UP_SETTLE: wait for quiet target hold before opening gate
+                servoTransfer.setPosition(Configuration.INTAKE_TRANSFER_POSITION_CLOSED);
+                setIntakePower(0.0);
+
+                double neededDwell = records.isEmpty() ? 0.35 : 0.25;
+                if (ctrl.isAtTarget() || Math.abs(targetTicksS - estVel) <= 18.0) {
+                    settleAccumSec += dt;
+                    if (settleAccumSec >= Math.max(0.0, neededDwell - 0.20)) {
+                        baselineVelSum += estVel;
+                        baselineVelCount++;
+                    }
+                } else {
+                    settleAccumSec = 0.0;
+                    baselineVelSum = 0.0;
+                    baselineVelCount = 0;
+                }
+
+                boolean timedOutReady = (now - stateEnterSec) >= 4.5 && Math.abs(targetTicksS - estVel) <= 60.0;
+                if (settleAccumSec >= neededDwell || timedOutReady) {
+                    baselineVelTicksS = (baselineVelCount >= 5) ? (baselineVelSum / baselineVelCount) : estVel;
+                    // Open transfer & drive intake motors to feed 1 ball
+                    servoTransfer.setPosition(Configuration.INTAKE_TRANSFER_POSITION_OPEN);
+                    setIntakePower(intakeFeedPower);
+                    feedOpenSec = now;
+                    stateEnterSec = now;
+                    state = 1;
+                } else if ((now - stateEnterSec) >= 5.5) {
+                    // Unable to reach target velocity -> stop safely
+                    break;
+                }
+            } else if (state == 1) {
+                // FEEDING_BALL: wait until flywheel detects ball impact, then immediately close gate!
+                double dropNow = baselineVelTicksS - estVel;
+                if (dropNow >= IMPACT_DROP_THRESHOLD_TICKS_S) {
+                    // Singulate! Immediately close transfer gate and stop intake motors
+                    servoTransfer.setPosition(Configuration.INTAKE_TRANSFER_POSITION_CLOSED);
+                    setIntakePower(0.0);
+
+                    contactSec = now;
+                    minVelTicksS = estVel;
+                    troughSec = now;
+                    recoverySec = Double.NaN;
+                    maxPostVelTicksS = baselineVelTicksS;
+                    recoverDwellSec = 0.0;
+                    stateEnterSec = now;
+                    state = 2;
+                } else if ((now - feedOpenSec) >= EMPTY_CHUTE_TIMEOUT_SEC) {
+                    // Chute is empty! Cleanly finish autonomous burst
+                    servoTransfer.setPosition(Configuration.INTAKE_TRANSFER_POSITION_CLOSED);
+                    setIntakePower(0.0);
+                    break;
+                }
+            } else {
+                // TRACKING_RECOVERY: gate closed, intake stopped; measure trough, recovery & overshoot
+                if (estVel < minVelTicksS) {
+                    minVelTicksS = estVel;
+                    troughSec = now;
+                }
+                double dropSoFar = baselineVelTicksS - minVelTicksS;
+                if (dropSoFar >= MIN_LOG_DROP_TICKS_S) {
+                    if (Double.isNaN(recoverySec) && estVel >= baselineVelTicksS - 20.0) {
+                        recoverySec = now - contactSec;
                     }
                     if (!Double.isNaN(recoverySec)) {
-                        maxVelAfterShot = Math.max(maxVelAfterShot, vel);
+                        maxPostVelTicksS = Math.max(maxPostVelTicksS, estVel);
+                        if (Math.abs(estVel - baselineVelTicksS) <= 22.0) {
+                            recoverDwellSec += dt;
+                        } else {
+                            recoverDwellSec = 0.0;
+                        }
                     }
                 }
-                if (now - shotStartSec >= 0.80) {
-                    trackingShot = false;
-                    if (verifyTargetTicksPerSec - minVelDuringShot > 35.0) {
-                        drops.add(verifyTargetTicksPerSec - minVelDuringShot);
-                        recoveries.add(Double.isNaN(recoverySec) ? 0.80 : recoverySec);
-                        overshoots.add(Math.max(0.0, maxVelAfterShot - verifyTargetTicksPerSec));
+
+                double elapsed = now - contactSec;
+                boolean doneRecovering = (!Double.isNaN(recoverySec) && elapsed >= 0.40 && recoverDwellSec >= 0.22)
+                        || elapsed >= 1.60;
+                if (doneRecovering) {
+                    if (dropSoFar >= MIN_LOG_DROP_TICKS_S) {
+                        double feedDelay = Math.max(0.0, contactSec - feedOpenSec);
+                        // Add ~12 ms onset correction from first touch to crossing -22 ticks/s
+                        double contactDur = Range.clip((troughSec - contactSec) + 0.012, 0.015, 0.080);
+                        double rec = Double.isNaN(recoverySec) ? elapsed : recoverySec;
+                        double postOs = Math.max(0.0, maxPostVelTicksS - baselineVelTicksS);
+                        ShotRecord sr = new ShotRecord(dropSoFar, feedDelay, contactDur, rec, postOs);
+                        records.add(sr);
+                        RobotLog.ii(TAG, String.format(Locale.US,
+                                "%s Shot #%d: drop=%.0f t/s feed=%.0fms contact=%.0fms rec=%.0fms os=%.0f t/s",
+                                phaseLabel, records.size(), sr.dropTicksS, sr.feedDelaySec * 1000.0,
+                                sr.contactDurationSec * 1000.0, sr.recoverySec * 1000.0, sr.postOvershootTicksS));
                     }
+
+                    if (records.size() >= MAX_SHOTS_PER_BURST) {
+                        break;
+                    }
+                    // Immediately ready for next pre-loaded ball!
+                    state = 0;
+                    stateEnterSec = now;
+                    settleAccumSec = 0.0;
+                    baselineVelSum = 0.0;
+                    baselineVelCount = 0;
                 }
             }
 
             if (now - lastTelem > 0.10) {
                 lastTelem = now;
-                telemetry.addData("Phase", "Stage 5: Interactive Ball Shots [A=Fire, B=Done]");
-                telemetry.addData("Flywheel", "%.0f / %d ticks/s | rdy=%s | mode=%s",
-                        vel, verifyTargetTicksPerSec, ctrl.isAtTarget(), ctrl.getMode());
-                telemetry.addData("Logged Shots", "%d (lastDrop=%.0f ticks/s)",
-                        drops.size(), drops.isEmpty() ? 0.0 : drops.get(drops.size() - 1));
+                String stName = (state == 0) ? "SPIN_UP/SETTLE"
+                        : ((state == 1) ? "AUTO-FEEDING BALL..." : "MEASURING RECOVERY");
+                telemetry.addData("Phase", "%s [B=Stop]", phaseLabel);
+                telemetry.addData("State", stName);
+                telemetry.addData("Flywheel", "%.0f / %.0f ticks/s | u=%.2f | mode=%s",
+                        estVel, targetTicksS, u, ctrl.getMode());
+                if (!records.isEmpty()) {
+                    ShotRecord last = records.get(records.size() - 1);
+                    telemetry.addData("Logged Shots", "%d (last: drop=%.0f t/s, feed=%.0fms, rec=%.0fms)",
+                            records.size(), last.dropTicksS, last.feedDelaySec * 1000.0, last.recoverySec * 1000.0);
+                } else {
+                    telemetry.addData("Logged Shots", "0 (waiting for Ball #1)");
+                }
                 telemetry.update();
             }
         }
 
         servoTransfer.setPosition(Configuration.INTAKE_TRANSFER_POSITION_CLOSED);
+        setIntakePower(0.0);
         motorExtake.setPower(0.0);
+        return records;
+    }
 
-        if (drops.isEmpty()) return ShotTuneResult.disabled();
-        double meanDrop = CalibrationMath.mean(drops);
-        double meanRec = CalibrationMath.mean(recoveries);
-        double maxOs = CalibrationMath.max(overshoots);
+    private void displayShotOnlyResultsUntilExit(ExtakeController.Params params, ShotTuneResult shot) {
+        boolean prevB = gamepad1.b;
+        while (opModeIsActive()) {
+            if (gamepad1.b && !prevB) break;
+            prevB = gamepad1.b;
 
-        // Synthesize conservative pre-shot voltage boost (~45% of impulse energy over 30 ms)
-        double pulseSec = 0.030;
-        double dropRadS = meanDrop * RAD_PER_TICK;
-        double boostVolts = Range.clip(0.45 * params.kAVoltsPerRadS2 * (dropRadS / pulseSec), 0.0, 4.5);
-        return new ShotTuneResult(true, drops.size(), meanDrop, meanRec, maxOs, boostVolts, pulseSec);
+            if (!shot.enabled) {
+                telemetry.addData("SHOTS ONLY COMPLETE [B=Exit]", "No ball impacts detected!");
+                telemetry.addLine("Check balls are loaded behind gate & intake power [L/R] feeds cleanly.");
+            } else {
+                telemetry.addData("SHOTS ONLY COMPLETE [B=Exit]", "Paste snippet from Logcat!");
+                telemetry.addData("Baseline (" + shot.shotCount + " shots)",
+                        "drop=%.0f t/s | rec=%.0f ms | os=%.0f t/s",
+                        shot.meanDropTicksS, shot.meanRecoverySec * 1000.0, shot.maxPostShotOvershootTicksS);
+                telemetry.addData("Feed Timing", "delay=%.0f ms (±%.0f ms) | contact=%.0f ms | consistent=%s",
+                        shot.meanFeedDelaySec * 1000.0, shot.feedDelayStdSec * 1000.0,
+                        shot.shotFeedPulseSec * 1000.0, shot.feedTimingConsistent);
+                telemetry.addData("Tuned Boost", "+%.2f V @ %.0f ms for %.0f ms | Qimp=%.0f",
+                        params.shotFeedBoostVolts, params.shotFeedDelaySec * 1000.0,
+                        params.shotFeedPulseSec * 1000.0, params.qVelImpactRadS2PerS);
+                if (shot.verifyShotCount > 0) {
+                    telemetry.addData("Verified (" + shot.verifyShotCount + " shots)",
+                            "rec=%.0f ms (vs %.0f ms base) | os=%.0f t/s",
+                            shot.verifyRecoverySec * 1000.0, shot.meanRecoverySec * 1000.0,
+                            shot.verifyMaxOvershootTicksS);
+                }
+            }
+            telemetry.update();
+            sleep(40);
+        }
+    }
+
+    private void setIntakePower(double power) {
+        if (motorIntakeLeft != null) motorIntakeLeft.setPower(power);
+        if (motorIntakeRight != null) motorIntakeRight.setPower(power);
     }
 
     // =========================================================================
@@ -1127,6 +1454,8 @@ public class CalibrateExtakeController extends LinearOpMode {
 
     private void stopAllMotors() {
         if (motorExtake != null) motorExtake.setPower(0.0);
+        if (motorIntakeLeft != null) motorIntakeLeft.setPower(0.0);
+        if (motorIntakeRight != null) motorIntakeRight.setPower(0.0);
         if (motorTurret != null) motorTurret.setPower(0.0);
         if (servoTransfer != null) {
             servoTransfer.setPosition(Configuration.INTAKE_TRANSFER_POSITION_CLOSED);
@@ -1178,8 +1507,9 @@ public class CalibrateExtakeController extends LinearOpMode {
             }
             if (shot.enabled) {
                 telemetry.addData("Shots (" + shot.shotCount + ")",
-                        "drop=%.0f t/s rec=%.0f ms os=%.0f",
-                        shot.meanDropTicksS, shot.meanRecoverySec * 1000.0, shot.maxPostShotOvershootTicksS);
+                        "drop=%.0f t/s rec=%.0f ms os=%.0f boost=%.2fV@%.0fms",
+                        shot.meanDropTicksS, shot.meanRecoverySec * 1000.0, shot.maxPostShotOvershootTicksS,
+                        shot.shotFeedBoostVolts, shot.shotFeedDelaySec * 1000.0);
             }
         }
         telemetry.update();
@@ -1424,29 +1754,67 @@ public class CalibrateExtakeController extends LinearOpMode {
         }
     }
 
+    public static final class ShotRecord {
+        public final double dropTicksS;
+        public final double feedDelaySec;
+        public final double contactDurationSec;
+        public final double recoverySec;
+        public final double postOvershootTicksS;
+
+        public ShotRecord(double dropTicksS, double feedDelaySec, double contactDurationSec,
+                          double recoverySec, double postOvershootTicksS) {
+            this.dropTicksS = dropTicksS;
+            this.feedDelaySec = feedDelaySec;
+            this.contactDurationSec = contactDurationSec;
+            this.recoverySec = recoverySec;
+            this.postOvershootTicksS = postOvershootTicksS;
+        }
+    }
+
     public static final class ShotTuneResult {
         public final boolean enabled;
         public final int shotCount;
         public final double meanDropTicksS;
         public final double meanRecoverySec;
         public final double maxPostShotOvershootTicksS;
+        public final double meanFeedDelaySec;
+        public final double feedDelayStdSec;
+        public final boolean feedTimingConsistent;
         public final double shotFeedBoostVolts;
         public final double shotFeedPulseSec;
+        public final double shotFeedDelaySec;
+        public final double recommendedQVelImpact;
+        public final int verifyShotCount;
+        public final double verifyRecoverySec;
+        public final double verifyMaxOvershootTicksS;
 
         public ShotTuneResult(boolean enabled, int shotCount, double meanDropTicksS,
                               double meanRecoverySec, double maxPostShotOvershootTicksS,
-                              double shotFeedBoostVolts, double shotFeedPulseSec) {
+                              double meanFeedDelaySec, double feedDelayStdSec,
+                              boolean feedTimingConsistent, double shotFeedBoostVolts,
+                              double shotFeedPulseSec, double shotFeedDelaySec,
+                              double recommendedQVelImpact, int verifyShotCount,
+                              double verifyRecoverySec, double verifyMaxOvershootTicksS) {
             this.enabled = enabled;
             this.shotCount = shotCount;
             this.meanDropTicksS = meanDropTicksS;
             this.meanRecoverySec = meanRecoverySec;
             this.maxPostShotOvershootTicksS = maxPostShotOvershootTicksS;
+            this.meanFeedDelaySec = meanFeedDelaySec;
+            this.feedDelayStdSec = feedDelayStdSec;
+            this.feedTimingConsistent = feedTimingConsistent;
             this.shotFeedBoostVolts = shotFeedBoostVolts;
             this.shotFeedPulseSec = shotFeedPulseSec;
+            this.shotFeedDelaySec = shotFeedDelaySec;
+            this.recommendedQVelImpact = recommendedQVelImpact;
+            this.verifyShotCount = verifyShotCount;
+            this.verifyRecoverySec = verifyRecoverySec;
+            this.verifyMaxOvershootTicksS = verifyMaxOvershootTicksS;
         }
 
         public static ShotTuneResult disabled() {
-            return new ShotTuneResult(false, 0, 0.0, 0.0, 0.0, 0.0, 0.030);
+            return new ShotTuneResult(false, 0, 0.0, 0.0, 0.0,
+                    0.0, 0.0, false, 0.0, 0.030, 0.0, 1500.0, 0, 0.0, 0.0);
         }
     }
 
@@ -2339,9 +2707,16 @@ public class CalibrateExtakeController extends LinearOpMode {
             }
             if (shot != null && shot.enabled) {
                 sb.append(String.format(Locale.US,
-                        "// Shots (%d): meanDrop=%.0f t/s meanRec=%.0fms maxPostOS=%.0f t/s\n",
-                        shot.shotCount, shot.meanDropTicksS, shot.meanRecoverySec * 1000.0,
-                        shot.maxPostShotOvershootTicksS));
+                        "// Shots (%d): drop=%.0f t/s feed=%.0fms(+-%.0fms) rec=%.0fms maxPostOS=%.0f t/s consistent=%s\n",
+                        shot.shotCount, shot.meanDropTicksS, shot.meanFeedDelaySec * 1000.0,
+                        shot.feedDelayStdSec * 1000.0, shot.meanRecoverySec * 1000.0,
+                        shot.maxPostShotOvershootTicksS, shot.feedTimingConsistent));
+                if (shot.verifyShotCount > 0) {
+                    sb.append(String.format(Locale.US,
+                            "// Shots Verify (%d): rec=%.0fms (vs %.0fms baseline) maxPostOS=%.0f t/s\n",
+                            shot.verifyShotCount, shot.verifyRecoverySec * 1000.0,
+                            shot.meanRecoverySec * 1000.0, shot.verifyMaxOvershootTicksS));
+                }
             }
             sb.append("// Paste into Configuration.java:\n");
             sb.append(String.format(Locale.US, "public static double EXTAKE_COAST_C0_RAD_S2 = %.4f;\n", p.coastC0RadS2));
@@ -2375,6 +2750,116 @@ public class CalibrateExtakeController extends LinearOpMode {
             sb.append(String.format(Locale.US, "public static double EXTAKE_TURRET_DELTA_DRAG_PER_RAD_S = %.4f;\n", p.turretDeltaDragPerRadS));
             sb.append(String.format(Locale.US, "public static double EXTAKE_SHOT_FEED_BOOST_V = %.4f;\n", p.shotFeedBoostVolts));
             sb.append(String.format(Locale.US, "public static double EXTAKE_SHOT_FEED_PULSE_SEC = %.4f;\n", p.shotFeedPulseSec));
+            sb.append(String.format(Locale.US, "public static double EXTAKE_SHOT_FEED_DELAY_SEC = %.4f;\n", p.shotFeedDelaySec));
+            return sb.toString();
+        }
+
+        /**
+         * Stage 5 pure-Java synthesis: derives optimal delay-aligned pre-shot feedforward
+         * {@code (shotFeedDelaySec, shotFeedBoostVolts, shotFeedPulseSec)} and impact tracking
+         * bandwidth {@code qVelImpactRadS2PerS} from logged autonomous burst shots.
+         *
+         * <p>Uses robust medians (immune to a single double-feed outlier) and disables open-loop
+         * pre-shot voltage boost whenever feed-delay jitter exceeds {@code 45 ms} so an irregular
+         * hopper can never cause pre-shot overshoot.
+         */
+        public static ShotTuneResult synthesizeShotTuning(
+                List<ShotRecord> baselineShots,
+                ExtakeController.Params plantParams,
+                List<ShotRecord> verifyShots
+        ) {
+            if (baselineShots == null || baselineShots.isEmpty()) {
+                return ShotTuneResult.disabled();
+            }
+
+            List<Double> drops = new ArrayList<>(baselineShots.size());
+            List<Double> delays = new ArrayList<>(baselineShots.size());
+            List<Double> contacts = new ArrayList<>(baselineShots.size());
+            List<Double> recs = new ArrayList<>(baselineShots.size());
+            List<Double> overshoots = new ArrayList<>(baselineShots.size());
+
+            for (ShotRecord sr : baselineShots) {
+                drops.add(sr.dropTicksS);
+                delays.add(sr.feedDelaySec);
+                contacts.add(sr.contactDurationSec);
+                recs.add(sr.recoverySec);
+                overshoots.add(sr.postOvershootTicksS);
+            }
+
+            double medDrop = median(drops);
+            double medDelay = median(delays);
+            double delayStd = (delays.size() >= 2) ? stdDev(delays, mean(delays)) : 0.0;
+            double medContact = clamp(median(contacts), 0.020, 0.065);
+            double medRec = median(recs);
+            double maxOs = max(overshoots);
+
+            // Consistent mechanical feed timing? (std <= 45 ms across burst shots)
+            boolean consistent = (delays.size() == 1) || (delayStd <= 0.045);
+
+            double radPerTick = TWO_PI / Math.max(1.0, plantParams.ticksPerRev);
+            double dropRadS = medDrop * radPerTick;
+            double kA = Math.max(1e-4, plantParams.kAVoltsPerRadS2);
+
+            double feedDelayCmd = 0.0;
+            double boostVolts = 0.0;
+            if (consistent) {
+                // Lead actual ball contact by transportDelay + 8 ms so armature current ramps
+                // right as the ball compresses into the launcher wheel.
+                feedDelayCmd = clamp(medDelay - plantParams.transportDelaySec - 0.008, 0.0, 0.50);
+                // Feed ~60% of ball energy impulse over measured contact duration (conservative
+                // against zero-load overshoot; CUSUM + LQR cleanly closes the remaining 40%).
+                boostVolts = clamp(0.60 * kA * (dropRadS / medContact), 0.0, 4.5);
+            }
+
+            // Tune reactive impact Q_vel from true ball deceleration energy (helps EVERY shot,
+            // including Ball #2/#3 in a continuous hold burst where transferOpen stays high!).
+            double aBall = dropRadS / Math.max(0.015, medContact);
+            double recQImp = clamp(
+                    Math.max(plantParams.qVelImpactRadS2PerS, 0.015 * aBall * aBall * medContact),
+                    1500.0, 6000.0);
+
+            int vCount = 0;
+            double vRec = 0.0;
+            double vMaxOs = 0.0;
+            if (verifyShots != null && !verifyShots.isEmpty()) {
+                vCount = verifyShots.size();
+                List<Double> vRecs = new ArrayList<>(vCount);
+                List<Double> vOs = new ArrayList<>(vCount);
+                for (ShotRecord sr : verifyShots) {
+                    vRecs.add(sr.recoverySec);
+                    vOs.add(sr.postOvershootTicksS);
+                }
+                vRec = median(vRecs);
+                vMaxOs = max(vOs);
+            }
+
+            return new ShotTuneResult(true, baselineShots.size(), medDrop, medRec, maxOs,
+                    medDelay, delayStd, consistent, boostVolts, medContact, feedDelayCmd,
+                    recQImp, vCount, vRec, vMaxOs);
+        }
+
+        /** Formats a compact paste-ready snippet for SHOTS_ONLY runs. */
+        public static String formatShotOnlySnippet(ExtakeController.Params p, ShotTuneResult shot) {
+            StringBuilder sb = new StringBuilder(512);
+            sb.append("// === CalibrateExtakeController (Stage 5 SHOTS ONLY) ===\n");
+            if (shot != null && shot.enabled) {
+                sb.append(String.format(Locale.US,
+                        "// Baseline (%d shots): drop=%.0f t/s | feed=%.0fms (+-%.0fms) | contact=%.0fms | rec=%.0fms | os=%.0f t/s\n",
+                        shot.shotCount, shot.meanDropTicksS, shot.meanFeedDelaySec * 1000.0,
+                        shot.feedDelayStdSec * 1000.0, shot.shotFeedPulseSec * 1000.0,
+                        shot.meanRecoverySec * 1000.0, shot.maxPostShotOvershootTicksS));
+                if (shot.verifyShotCount > 0) {
+                    sb.append(String.format(Locale.US,
+                            "// Verified (%d shots): rec=%.0fms (vs %.0fms base) | os=%.0f t/s\n",
+                            shot.verifyShotCount, shot.verifyRecoverySec * 1000.0,
+                            shot.meanRecoverySec * 1000.0, shot.verifyMaxOvershootTicksS));
+                }
+            }
+            sb.append("// Update in Configuration.java:\n");
+            sb.append(String.format(Locale.US, "public static double EXTAKE_Q_VEL_IMPACT = %.1f;\n", p.qVelImpactRadS2PerS));
+            sb.append(String.format(Locale.US, "public static double EXTAKE_SHOT_FEED_BOOST_V = %.4f;\n", p.shotFeedBoostVolts));
+            sb.append(String.format(Locale.US, "public static double EXTAKE_SHOT_FEED_PULSE_SEC = %.4f;\n", p.shotFeedPulseSec));
+            sb.append(String.format(Locale.US, "public static double EXTAKE_SHOT_FEED_DELAY_SEC = %.4f;\n", p.shotFeedDelaySec));
             return sb.toString();
         }
 

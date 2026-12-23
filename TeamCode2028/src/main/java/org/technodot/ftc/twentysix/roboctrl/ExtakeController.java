@@ -97,6 +97,7 @@ public class ExtakeController {
         public double turretDeltaDragPerRadS = 0.0; // extra accel drag (rad/s^2) per |rad/s| turret yaw
         public double shotFeedBoostVolts = 0.0;
         public double shotFeedPulseSec = 0.030;
+        public double shotFeedDelaySec = 0.0;       // mechanical travel delay from transfer open to wheel contact
 
         // Physics-based fire-readiness gate
         public double readyVelTolRadS = 4.5;        // ~43 RPM (~20 ticks/s)
@@ -141,6 +142,7 @@ public class ExtakeController {
             p.turretDeltaDragPerRadS = this.turretDeltaDragPerRadS;
             p.shotFeedBoostVolts = this.shotFeedBoostVolts;
             p.shotFeedPulseSec = this.shotFeedPulseSec;
+            p.shotFeedDelaySec = this.shotFeedDelaySec;
             p.readyVelTolRadS = this.readyVelTolRadS;
             p.readyAccelTolRadS2 = this.readyAccelTolRadS2;
             p.readyDwellSec = this.readyDwellSec;
@@ -204,6 +206,7 @@ public class ExtakeController {
     private int transientGateTicks = 0;
     private double lastDelayedVeff = 0.0;
     private boolean prevTransferOpen = false;
+    private double shotBoostDelayTimerSec = 0.0;
     private double shotBoostTimerSec = 0.0;
 
     // Hysteretic mode machine & readiness gate
@@ -288,6 +291,7 @@ public class ExtakeController {
         transientGateTicks = 0;
         lastDelayedVeff = 0.0;
         prevTransferOpen = false;
+        shotBoostDelayTimerSec = 0.0;
         shotBoostTimerSec = 0.0;
 
         inHoldMode = false;
@@ -354,10 +358,34 @@ public class ExtakeController {
 
             updatePredictiveBusVoltage(busVoltage, adcAgeSec, otherAmps);
 
-            // Detect rising edge of transferOpen for proactive shot-impact arming & boost pulse
+            // Detect rising edge of transferOpen for delay-aligned shot-impact arming & boost pulse
             boolean transferRising = transferOpen && !prevTransferOpen;
             prevTransferOpen = transferOpen;
-            if (transferRising && targetVelRadS > IDLE_TARGET_EPS_RAD_S) {
+            boolean nearTargetForFeed = inHoldMode
+                    || Math.abs(targetVelRadS - velHatRadS) <= Math.max(25.0, params.holdExitTolRadS * 1.5);
+            boolean fireShotArmNow = false;
+            if (transferRising && targetVelRadS > IDLE_TARGET_EPS_RAD_S && nearTargetForFeed) {
+                double feedDelay = Math.max(0.0, params.shotFeedDelaySec);
+                if (feedDelay <= 1e-4) {
+                    fireShotArmNow = true;
+                    shotBoostDelayTimerSec = 0.0;
+                } else {
+                    shotBoostDelayTimerSec = feedDelay;
+                }
+            } else if (shotBoostDelayTimerSec > 0.0) {
+                if (!transferOpen) {
+                    // Gate closed before ball reached flywheel -> cancel pending feed boost
+                    shotBoostDelayTimerSec = 0.0;
+                } else {
+                    shotBoostDelayTimerSec -= dt;
+                    if (shotBoostDelayTimerSec <= 0.0) {
+                        shotBoostDelayTimerSec = 0.0;
+                        fireShotArmNow = true;
+                    }
+                }
+            }
+
+            if (fireShotArmNow) {
                 impactTimerSec = Math.max(impactTimerSec, params.impactHoldDurationSec);
                 if (params.shotFeedBoostVolts > 0.0 && params.shotFeedPulseSec > 0.0) {
                     shotBoostTimerSec = params.shotFeedPulseSec;
@@ -365,7 +393,7 @@ public class ExtakeController {
             }
 
             // --- 2. Variable-dt 3-state Position-Fed Adaptive-Q EKF ---
-            stepEkf(unwrappedPosRad, dt, absTurretRate, transferRising);
+            stepEkf(unwrappedPosRad, dt, absTurretRate, fireShotArmNow);
         }
 
         // --- 3. Multi-segment Exact-ZOH Smith Predictor over transportDelaySec ---
@@ -378,6 +406,7 @@ public class ExtakeController {
             inHoldMode = false;
             inBrakeMode = false;
             readyDwellAccumSec = 0.0;
+            shotBoostDelayTimerSec = 0.0;
             shotBoostTimerSec = 0.0;
             mode = Mode.IDLE_COAST;
 
