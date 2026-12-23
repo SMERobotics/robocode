@@ -75,6 +75,8 @@ public class BaboOS extends OpMode {
         DeviceExtake.setVelocity(gamepad1.right_trigger * 1300);
         if (gamepad1.a) DeviceIntake.setFlowerDown();
         if (gamepad1.b) DeviceIntake.setFlowerUp();
+        if (gamepad1.right_bumper) DeviceTurret.setHeadingTarget(DeviceTurret.getHeadingTarget() + 10.0);
+        if (gamepad1.left_bumper) DeviceTurret.setHeadingTarget(DeviceTurret.getHeadingTarget() - 10.0);
 
         beginStage(Device::loop);
         pushTelemetry("running");
