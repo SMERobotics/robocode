@@ -13,6 +13,7 @@ import com.qualcomm.robotcore.util.RobotLog;
 import org.technodot.ftc.twentysix.common.Alliance;
 import org.technodot.ftc.twentysix.robocore.DeviceEncoder;
 import org.technodot.ftc.twentysix.robocore.DeviceExtake;
+import org.technodot.ftc.twentysix.robocore.DeviceOctoQuad;
 import org.technodot.ftc.twentysix.roboctrl.TurretController;
 
 import java.util.ArrayList;
@@ -77,6 +78,7 @@ public class CalibrateTurretController extends LinearOpMode {
     private VoltageSensor voltageSensor;
     private DcMotorEx motorTurret;
     private DcMotorEx motorExtake;
+    private DeviceOctoQuad deviceOctoQuad;
     private DeviceEncoder deviceEncoder;
 
     private boolean motorEncoderAvailable = false;
@@ -167,6 +169,8 @@ public class CalibrateTurretController extends LinearOpMode {
             }
         } finally {
             stopAllMotors();
+            if (deviceEncoder != null) deviceEncoder.stop();
+            if (deviceOctoQuad != null) deviceOctoQuad.stop();
         }
     }
 
@@ -203,10 +207,14 @@ public class CalibrateTurretController extends LinearOpMode {
         motorExtake.setMode(DcMotor.RunMode.RUN_USING_ENCODER);
         motorExtake.setPower(0.0);
 
+        deviceOctoQuad = new DeviceOctoQuad();
+        deviceOctoQuad.setup(hardwareMap, telemetry, Alliance.BLUE);
+        deviceOctoQuad.init();
+
         deviceEncoder = new DeviceEncoder();
         deviceEncoder.setup(hardwareMap, telemetry, Alliance.BLUE);
         deviceEncoder.init();
-        if (!DeviceEncoder.isConnected()) {
+        if (!DeviceOctoQuad.isConnected()) {
             throw new CalibrationAbortException("OctoQuad not detected on I2C! Check Port 1 Bus 1 wiring.");
         }
 

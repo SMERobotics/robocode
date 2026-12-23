@@ -3,13 +3,24 @@ package org.technodot.ftc.twentysix.robocore;
 import com.qualcomm.hardware.digitalchickenlabs.OctoQuad;
 import org.firstinspires.ftc.robotcore.external.navigation.AngleUnit;
 
+/**
+ * Turret encoder device backed by {@link DeviceOctoQuad} (REV Through Bore Encoder V2 at 2:1
+ * overdrive: quadrature on {@link #QUAD_CHANNEL}, absolute PWM on {@link #ABS_CHANNEL}).
+ *
+ * <p>Handles glitch-proof multi-sample ABS boot seeding, continuous unwrapped turret position
+ * tracking, velocity scaling, PWM lag-compensated Quad-vs-ABS cross-checking, and single-tick
+ * jump rejection. Delegates OctoQuad hardware ownership, reboot detection, flash-safe channel
+ * configuration, and bulk I2C reads to {@link DeviceOctoQuad}.
+ */
 public class DeviceEncoder extends Device {
 
-    private static final int Q = 0;
-    private static final int A = 4;
+    public static final int QUAD_CHANNEL = 0;
+    public static final int ABS_CHANNEL = 4;
 
     private static final int Q_VEL_MS = 10;
     private static final int A_VEL_MS = 100;
+    private static final int ABS_MIN_PULSE_PARAM_US = 4;
+    private static final int ABS_MAX_PULSE_PARAM_US = 998;
 
     // REV Through Bore V2 absolute PWM pulse range (us) for [0, 360] deg on the encoder
     private static final double MIN_PULSE_US = 3.884;
@@ -32,19 +43,15 @@ public class DeviceEncoder extends Device {
     private static final double MAX_PLAUSIBLE_SPEED_DEG_S = 1200.0; // ~1.8x physical free speed
     private static final double MAX_STEP_JUMP_MARGIN_DEG = 10.0;
 
-    private static OctoQuad octoquad;
-    private static final OctoQuad.EncoderDataBlock data = new OctoQuad.EncoderDataBlock();
-
-    private static boolean connected = false;
     private static boolean seeded = false;
-    private static int lastUptimeMs = -1;
+    private static int seededBootGeneration = -1;
     private static int seedQuadTicks = 0;
     private static double seedTurretDeg = 0.0;
 
     // Primitive-only seed accumulator (zero allocations)
     private static int seedCount = 0;
-    private static int seedMinPulseUs = 0;
-    private static int seedMaxPulseUs = 0;
+    private static int seedMinPulseUs = Integer.MAX_VALUE;
+    private static int seedMaxPulseUs = Integer.MIN_VALUE;
     private static double seedPulseSumUs = 0.0;
     private static int seedStartQuadTicks = 0;
 
@@ -52,79 +59,107 @@ public class DeviceEncoder extends Device {
     private static double velocityDegPerSec = 0.0;
     private static double syncErrorDeg = Double.NaN;
     private static boolean absValid = false;
+    private static boolean dataValid = false;
     private static boolean hasPrevPosition = false;
     private static boolean spikeDetected = false;
     private static int rawQuadTicks = 0;
     private static int rawAbsPulseUs = 0;
 
     private static long lastReadNs = 0L;
+    private static long lastValidPositionNs = 0L;
     private static double dt = 0.0;
+    private static long lastProcessedReadSeq = -1L;
 
     @Override
     public void init() {
-        octoquad = h.get(OctoQuad.class, "octoquad");
-        connected = (octoquad.getChipId() == OctoQuad.OCTOQUAD_CHIP_ID);
+        if (!DeviceOctoQuad.isInitialized()) {
+            DeviceOctoQuad octoQuad = new DeviceOctoQuad();
+            octoQuad.setup(h, t, a);
+            octoQuad.init();
+        }
+        initAfterOctoQuad();
+    }
+
+    static void initAfterOctoQuad() {
         lastReadNs = 0L;
+        lastValidPositionNs = 0L;
         dt = 0.0;
         hasPrevPosition = false;
         spikeDetected = false;
+        dataValid = false;
+        lastProcessedReadSeq = DeviceOctoQuad.getEncoderReadSeq();
 
-        if (!connected) return;
+        if (!DeviceOctoQuad.isConnected()) return;
 
         // Detect OctoQuad power-cycle / ESD reset between OpModes so stale quad offsets are never trusted
-        int uptimeMs = octoquad.getUptimeMs();
-        if (seeded && lastUptimeMs >= 0 && uptimeMs < lastUptimeMs) {
+        int bootGen = DeviceOctoQuad.getBootGeneration();
+        if (seeded && seededBootGeneration != bootGen) {
             seeded = false;
+            seededBootGeneration = -1;
             resetSeedAccumulator();
         }
-        lastUptimeMs = uptimeMs;
 
-        // Avoid redundant flash writes on every OpMode init
-        configureOctoQuadIfNeeded();
+        // Configure turret channels only if they differ from current OctoQuad settings (avoids flash wear)
+        DeviceOctoQuad.configureQuadratureChannel(
+                QUAD_CHANNEL, OctoQuad.EncoderDirection.REVERSE, Q_VEL_MS);
+        DeviceOctoQuad.configurePulseWidthChannel(
+                ABS_CHANNEL, ABS_MIN_PULSE_PARAM_US, ABS_MAX_PULSE_PARAM_US, false, A_VEL_MS);
+        DeviceOctoQuad.saveParametersToFlashIfNeeded();
 
         if (!seeded) {
             resetSeedAccumulator();
             seedEncoder();
         } else {
             // Refresh live cache immediately so init_loop() telemetry & isHealthy() are never stale
-            octoquad.readAllEncoderData(data);
-            updateFromData();
+            DeviceOctoQuad.forceReadEncoderData();
+            processSnapshot(false);
         }
     }
 
     @Override
     public void init_loop() {
         // Accumulate clean ABS seed samples until latched (zero I2C traffic once seeded)
-        if (connected && !seeded) seedEncoder();
+        if (DeviceOctoQuad.isConnected() && !seeded) seedEncoder();
     }
 
     @Override
     public void start() {
-        // Prevent the first read() after START from seeing a huge dt from waiting in INIT
+        // Prevent the first read()/update() after START from seeing a huge dt from waiting in INIT
         lastReadNs = 0L;
         dt = 0.0;
+        lastProcessedReadSeq = DeviceOctoQuad.getEncoderReadSeq();
     }
 
     @Override
     public void loop() {
-        // Intentionally empty; caller invokes read() on demand
+        // Intentionally empty; caller invokes read() or update() on demand
     }
 
     @Override
     public void stop() {
     }
 
-    /** Performs a single bulk I2C read and updates all cached turret measurements and dt. */
+    /**
+     * Fetches fresh encoder data via {@link DeviceOctoQuad#readEncoderData()} (or reuses the
+     * current cycle's bulk snapshot when manual bulk caching is enabled) and updates all cached
+     * turret measurements and {@code dt}.
+     */
     public static void read() {
-        if (!connected) return;
+        if (!DeviceOctoQuad.isConnected()) return;
+        DeviceOctoQuad.readEncoderData();
+        update();
+    }
 
-        octoquad.readAllEncoderData(data);
-        long nowNs = System.nanoTime();
-        dt = (lastReadNs == 0L) ? 0.0 : (nowNs - lastReadNs) * 1e-9;
-        lastReadNs = nowNs;
-
-        if (!seeded) trySeedFromData();
-        updateFromData();
+    /**
+     * Updates cached turret measurements and {@code dt} from the latest encoder snapshot already
+     * read by {@link DeviceOctoQuad} (e.g., after {@link DeviceOctoQuad#readAll()}), without
+     * initiating an extra I2C transaction. No-op if the latest snapshot was already processed.
+     */
+    public static void update() {
+        if (!DeviceOctoQuad.isConnected()) return;
+        long seq = DeviceOctoQuad.getEncoderReadSeq();
+        if (seq == lastProcessedReadSeq) return;
+        processSnapshot(true);
     }
 
     /**
@@ -132,7 +167,7 @@ public class DeviceEncoder extends Device {
      * Returns true once seeded within {@code timeoutMs}.
      */
     public static boolean seedBlocking(long timeoutMs) {
-        if (!connected) return false;
+        if (!DeviceOctoQuad.isConnected()) return false;
         long deadlineNs = System.nanoTime() + timeoutMs * 1_000_000L;
         while (!seeded && System.nanoTime() < deadlineNs) {
             seedEncoder();
@@ -162,12 +197,12 @@ public class DeviceEncoder extends Device {
         return syncErrorDeg;
     }
 
-    /** Exact seconds elapsed between the two most recent read() calls (0.0 on first read). */
+    /** Exact seconds elapsed between the two most recent processed reads (0.0 on first read). */
     public static double getDt() {
         return dt;
     }
 
-    /** System.nanoTime() captured immediately after the latest I2C read. */
+    /** {@code System.nanoTime()} captured immediately after the latest processed I2C read. */
     public static long getReadTimestampNs() {
         return lastReadNs;
     }
@@ -187,13 +222,14 @@ public class DeviceEncoder extends Device {
         return absValid ? absToEncDeg(rawAbsPulseUs) : Double.NaN;
     }
 
+    /** Delegates to {@link DeviceOctoQuad#isConnected()}. */
     public static boolean isConnected() {
-        return connected;
+        return DeviceOctoQuad.isConnected();
     }
 
-    /** True if the OctoQuad is connected, seeded, glitch-free, and Quad agrees with ABS (when valid). */
+    /** True if the OctoQuad is connected, seeded, CRC-valid, glitch-free, and Quad agrees with ABS (when valid). */
     public static boolean isHealthy() {
-        return connected && seeded && !spikeDetected
+        return DeviceOctoQuad.isConnected() && seeded && dataValid && !spikeDetected
                 && (!absValid || Math.abs(syncErrorDeg) < MAX_SYNC_ERR_DEG);
     }
 
@@ -208,41 +244,12 @@ public class DeviceEncoder extends Device {
     /** Forces a fresh multi-sample ABS seed (only call when turret is stationary inside (-90, +90) deg). */
     public static void reseed() {
         seeded = false;
+        seededBootGeneration = -1;
         hasPrevPosition = false;
+        lastValidPositionNs = 0L;
         spikeDetected = false;
         resetSeedAccumulator();
         seedEncoder();
-    }
-
-    private static void configureOctoQuadIfNeeded() {
-        boolean needsConfig = octoquad.getChannelBankConfig()
-                != OctoQuad.ChannelBankConfig.BANK1_QUADRATURE_BANK2_PULSE_WIDTH
-                || octoquad.getSingleEncoderDirection(Q) != OctoQuad.EncoderDirection.REVERSE
-                || octoquad.getSingleVelocitySampleInterval(Q) != Q_VEL_MS
-                || octoquad.getSingleChannelPulseWidthTracksWrap(A)
-                || octoquad.getSingleVelocitySampleInterval(A) != A_VEL_MS
-                || octoquad.getI2cRecoveryMode()
-                        != OctoQuad.I2cRecoveryMode.MODE_2_M1_PLUS_SCL_IDLE_ONESHOT_TGL;
-
-        if (!needsConfig) {
-            OctoQuad.ChannelPulseWidthParams pw = octoquad.getSingleChannelPulseWidthParams(A);
-            if (pw == null || pw.min_length_us != 4 || pw.max_length_us != 998) {
-                needsConfig = true;
-            }
-        }
-
-        if (needsConfig) {
-            octoquad.setChannelBankConfig(OctoQuad.ChannelBankConfig.BANK1_QUADRATURE_BANK2_PULSE_WIDTH);
-            octoquad.setSingleEncoderDirection(Q, OctoQuad.EncoderDirection.REVERSE);
-            octoquad.setSingleVelocitySampleInterval(Q, Q_VEL_MS);
-
-            octoquad.setSingleChannelPulseWidthParams(A, new OctoQuad.ChannelPulseWidthParams(4, 998));
-            octoquad.setSingleChannelPulseWidthTracksWrap(A, false);
-            octoquad.setSingleVelocitySampleInterval(A, A_VEL_MS);
-            octoquad.setI2cRecoveryMode(OctoQuad.I2cRecoveryMode.MODE_2_M1_PLUS_SCL_IDLE_ONESHOT_TGL);
-
-            octoquad.saveParametersToFlash();
-        }
     }
 
     private static void resetSeedAccumulator() {
@@ -254,17 +261,38 @@ public class DeviceEncoder extends Device {
     }
 
     private static void seedEncoder() {
-        if (!connected) return;
-        octoquad.readAllEncoderData(data);
-        trySeedFromData();
-        updateFromData();
+        if (!DeviceOctoQuad.isConnected()) return;
+        DeviceOctoQuad.forceReadEncoderData();
+        processSnapshot(false);
     }
 
-    private static void trySeedFromData() {
-        int pulseUs = data.positions[A];
+    private static void processSnapshot(boolean trackTiming) {
+        lastProcessedReadSeq = DeviceOctoQuad.getEncoderReadSeq();
+        long readNs = DeviceOctoQuad.getEncoderReadTimestampNs();
+
+        if (trackTiming) {
+            dt = (lastReadNs == 0L || readNs <= lastReadNs) ? 0.0 : (readNs - lastReadNs) * 1e-9;
+            lastReadNs = readNs;
+        }
+
+        if (!DeviceOctoQuad.isEncoderDataValid()) {
+            dataValid = false;
+            syncErrorDeg = Double.NaN;
+            return;
+        }
+
+        dataValid = true;
+        if (!seeded) {
+            trySeedFromOctoQuad();
+        }
+        updateFromOctoQuad(readNs);
+    }
+
+    private static void trySeedFromOctoQuad() {
+        int pulseUs = DeviceOctoQuad.getEncoderPosition(ABS_CHANNEL);
         if (pulseUs < MIN_VALID_PULSE_US || pulseUs > MAX_VALID_PULSE_US) return;
 
-        int quadTicks = data.positions[Q];
+        int quadTicks = DeviceOctoQuad.getEncoderPosition(QUAD_CHANNEL);
         if (seedCount == 0) {
             seedStartQuadTicks = quadTicks;
             seedMinPulseUs = pulseUs;
@@ -296,14 +324,15 @@ public class DeviceEncoder extends Device {
             double meanPulseUs = seedPulseSumUs / seedCount;
             seedQuadTicks = quadTicks;
             seedTurretDeg = (absToEncDeg(meanPulseUs) - ENCODER_FORWARD_DEG) / 2.0;
+            seededBootGeneration = DeviceOctoQuad.getBootGeneration();
             seeded = true;
         }
     }
 
-    private static void updateFromData() {
-        rawQuadTicks = data.positions[Q];
-        rawAbsPulseUs = data.positions[A];
-        velocityDegPerSec = data.velocities[Q] * TURRET_VEL_SCALE;
+    private static void updateFromOctoQuad(long readNs) {
+        rawQuadTicks = DeviceOctoQuad.getEncoderPosition(QUAD_CHANNEL);
+        rawAbsPulseUs = DeviceOctoQuad.getEncoderPosition(ABS_CHANNEL);
+        velocityDegPerSec = DeviceOctoQuad.getEncoderVelocity(QUAD_CHANNEL) * TURRET_VEL_SCALE;
 
         absValid = (rawAbsPulseUs >= MIN_VALID_PULSE_US && rawAbsPulseUs <= MAX_VALID_PULSE_US);
 
@@ -315,8 +344,11 @@ public class DeviceEncoder extends Device {
         double candidatePosDeg = seedTurretDeg + (rawQuadTicks - seedQuadTicks) * TURRET_DEG_PER_TICK;
 
         // Reject physically impossible single-tick I2C corruption jumps (triggers clean motor failover)
-        if (hasPrevPosition && dt > 0.0 && dt < 0.25) {
-            double maxPlausibleJump = MAX_PLAUSIBLE_SPEED_DEG_S * dt + MAX_STEP_JUMP_MARGIN_DEG;
+        double posDt = (lastValidPositionNs == 0L || readNs <= lastValidPositionNs)
+                ? dt
+                : (readNs - lastValidPositionNs) * 1e-9;
+        if (hasPrevPosition && dt > 0.0 && posDt > 0.0 && posDt < 0.25) {
+            double maxPlausibleJump = MAX_PLAUSIBLE_SPEED_DEG_S * posDt + MAX_STEP_JUMP_MARGIN_DEG;
             if (Math.abs(candidatePosDeg - positionDeg) > maxPlausibleJump) {
                 spikeDetected = true;
                 syncErrorDeg = Double.NaN;
@@ -326,6 +358,7 @@ public class DeviceEncoder extends Device {
         spikeDetected = false;
         positionDeg = candidatePosDeg;
         hasPrevPosition = true;
+        lastValidPositionNs = readNs;
 
         if (absValid) {
             // Account for ~1 ms PWM capture period lag during high-speed slews
@@ -345,5 +378,26 @@ public class DeviceEncoder extends Device {
 
     private static double wrap360(double deg) {
         return ((deg % 360.0) + 360.0) % 360.0;
+    }
+
+    static void resetStaticStateForTest() {
+        seeded = false;
+        seededBootGeneration = -1;
+        seedQuadTicks = 0;
+        seedTurretDeg = 0.0;
+        resetSeedAccumulator();
+        positionDeg = 0.0;
+        velocityDegPerSec = 0.0;
+        syncErrorDeg = Double.NaN;
+        absValid = false;
+        dataValid = false;
+        hasPrevPosition = false;
+        spikeDetected = false;
+        rawQuadTicks = 0;
+        rawAbsPulseUs = 0;
+        lastReadNs = 0L;
+        lastValidPositionNs = 0L;
+        dt = 0.0;
+        lastProcessedReadSeq = -1L;
     }
 }

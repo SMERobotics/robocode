@@ -16,6 +16,7 @@ import org.technodot.ftc.twentysix.Configuration;
 import org.technodot.ftc.twentysix.common.Alliance;
 import org.technodot.ftc.twentysix.robocore.DeviceEncoder;
 import org.technodot.ftc.twentysix.robocore.DeviceExtake;
+import org.technodot.ftc.twentysix.robocore.DeviceOctoQuad;
 import org.technodot.ftc.twentysix.roboctrl.ExtakeController;
 
 import java.util.ArrayList;
@@ -81,6 +82,7 @@ public class CalibrateExtakeController extends LinearOpMode {
     private Servo servoIntake;
     private Servo servoTransfer;
     private DcMotorEx motorTurret;
+    private DeviceOctoQuad deviceOctoQuad;
     private DeviceEncoder deviceEncoder;
 
     private double restVocVolts = 12.0;
@@ -182,6 +184,8 @@ public class CalibrateExtakeController extends LinearOpMode {
             }
         } finally {
             stopAllMotors();
+            if (deviceEncoder != null) deviceEncoder.stop();
+            if (deviceOctoQuad != null) deviceOctoQuad.stop();
         }
     }
 
@@ -723,10 +727,14 @@ public class CalibrateExtakeController extends LinearOpMode {
             return TurretCouplingResult.disabled();
         }
         try {
+            deviceOctoQuad = new DeviceOctoQuad();
+            deviceOctoQuad.setup(hardwareMap, telemetry, Alliance.BLUE);
+            deviceOctoQuad.init();
+
             deviceEncoder = new DeviceEncoder();
             deviceEncoder.setup(hardwareMap, telemetry, Alliance.BLUE);
             deviceEncoder.init();
-            if (!DeviceEncoder.isConnected() || !DeviceEncoder.seedBlocking(1500)) {
+            if (!DeviceOctoQuad.isConnected() || !DeviceEncoder.seedBlocking(1500)) {
                 return TurretCouplingResult.disabled();
             }
             DeviceEncoder.read();
