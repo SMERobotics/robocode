@@ -1173,8 +1173,10 @@ public class CalibrateExtakeController extends LinearOpMode {
     private List<ShotRecord> executeAutonomousShotBurst(
             ExtakeController.Params params, double targetTicksS, String phaseLabel
     ) {
-        final double IMPACT_DROP_THRESHOLD_TICKS_S = 22.0;
-        final double MIN_LOG_DROP_TICKS_S = 25.0;
+        final double IMPACT_DROP_THRESHOLD_TICKS_S = 38.0;
+        final double MIN_LOG_DROP_TICKS_S = 45.0;
+        final double MIN_FEED_BLANKING_SEC = 0.065;
+        final double MIN_SHOT_RECOVERY_SEC = 0.040;
         final double EMPTY_CHUTE_TIMEOUT_SEC = 2.20;
         final int MAX_SHOTS_PER_BURST = 6;
 
@@ -1220,7 +1222,11 @@ public class CalibrateExtakeController extends LinearOpMode {
             if (gamepad1.b && !prevB) break;
             prevB = gamepad1.b;
 
-            boolean transferOpen = (state == 1);
+            // Only feed transferOpen preview into controller once delay/boost are configured;
+            // during Baseline Burst (delay=0, boost=0), feeding transferOpen=true at t=0 arms
+            // qVelImpact ~230 ms early right during intake-motor startup sag and creates ghost blips!
+            boolean transferOpen = (state == 1)
+                    && (params.shotFeedBoostVolts > 0.0 || params.shotFeedDelaySec > 0.0);
             double vBus = readVoltage(false);
             checkVoltageOrAbort(vBus);
             double adcAge = Math.max(0.0, (nowNs - lastVoltageReadNs) * 1e-9);
@@ -1261,9 +1267,10 @@ public class CalibrateExtakeController extends LinearOpMode {
                     break;
                 }
             } else if (state == 1) {
-                // FEEDING_BALL: wait until flywheel detects ball impact, then immediately close gate!
+                // FEEDING_BALL: wait past mechanical gate-travel blanking, then singulate on real drop!
                 double dropNow = baselineVelTicksS - estVel;
-                if (dropNow >= IMPACT_DROP_THRESHOLD_TICKS_S) {
+                if ((now - feedOpenSec) >= MIN_FEED_BLANKING_SEC
+                        && dropNow >= IMPACT_DROP_THRESHOLD_TICKS_S) {
                     // Singulate! Immediately close transfer gate and stop intake motors
                     servoTransfer.setPosition(Configuration.INTAKE_TRANSFER_POSITION_CLOSED);
                     setIntakePower(0.0);
@@ -1307,11 +1314,13 @@ public class CalibrateExtakeController extends LinearOpMode {
                 boolean doneRecovering = (!Double.isNaN(recoverySec) && elapsed >= 0.40 && recoverDwellSec >= 0.22)
                         || elapsed >= 1.60;
                 if (doneRecovering) {
-                    if (dropSoFar >= MIN_LOG_DROP_TICKS_S) {
-                        double feedDelay = Math.max(0.0, contactSec - feedOpenSec);
-                        // Add ~12 ms onset correction from first touch to crossing -22 ticks/s
-                        double contactDur = Range.clip((troughSec - contactSec) + 0.012, 0.015, 0.080);
-                        double rec = Double.isNaN(recoverySec) ? elapsed : recoverySec;
+                    double rec = Double.isNaN(recoverySec) ? elapsed : recoverySec;
+                    double feedDelay = Math.max(0.0, contactSec - feedOpenSec);
+                    if (dropSoFar >= MIN_LOG_DROP_TICKS_S
+                            && rec >= MIN_SHOT_RECOVERY_SEC
+                            && feedDelay >= MIN_FEED_BLANKING_SEC) {
+                        // Add ~14 ms onset correction from first touch to crossing -38 ticks/s
+                        double contactDur = Range.clip((troughSec - contactSec) + 0.014, 0.015, 0.080);
                         double postOs = Math.max(0.0, maxPostVelTicksS - baselineVelTicksS);
                         ShotRecord sr = new ShotRecord(dropSoFar, feedDelay, contactDur, rec, postOs);
                         records.add(sr);
@@ -2772,13 +2781,25 @@ public class CalibrateExtakeController extends LinearOpMode {
                 return ShotTuneResult.disabled();
             }
 
-            List<Double> drops = new ArrayList<>(baselineShots.size());
-            List<Double> delays = new ArrayList<>(baselineShots.size());
-            List<Double> contacts = new ArrayList<>(baselineShots.size());
-            List<Double> recs = new ArrayList<>(baselineShots.size());
-            List<Double> overshoots = new ArrayList<>(baselineShots.size());
-
+            // Filter out intake-startup air / ghost blips (tiny drop, ultra-fast <40 ms recovery,
+            // or impossible <65 ms feed time) before computing medians & timing consistency.
+            List<ShotRecord> validBase = new ArrayList<>(baselineShots.size());
             for (ShotRecord sr : baselineShots) {
+                if (sr.dropTicksS >= 45.0 && sr.recoverySec >= 0.040 && sr.feedDelaySec >= 0.065) {
+                    validBase.add(sr);
+                }
+            }
+            if (validBase.isEmpty()) {
+                validBase.addAll(baselineShots);
+            }
+
+            List<Double> drops = new ArrayList<>(validBase.size());
+            List<Double> delays = new ArrayList<>(validBase.size());
+            List<Double> contacts = new ArrayList<>(validBase.size());
+            List<Double> recs = new ArrayList<>(validBase.size());
+            List<Double> overshoots = new ArrayList<>(validBase.size());
+
+            for (ShotRecord sr : validBase) {
                 drops.add(sr.dropTicksS);
                 delays.add(sr.feedDelaySec);
                 contacts.add(sr.contactDurationSec);
@@ -2793,7 +2814,7 @@ public class CalibrateExtakeController extends LinearOpMode {
             double medRec = median(recs);
             double maxOs = max(overshoots);
 
-            // Consistent mechanical feed timing? (std <= 45 ms across burst shots)
+            // Consistent mechanical feed timing? (std <= 45 ms across valid ball shots)
             boolean consistent = (delays.size() == 1) || (delayStd <= 0.045);
 
             double radPerTick = TWO_PI / Math.max(1.0, plantParams.ticksPerRev);
@@ -2806,9 +2827,9 @@ public class CalibrateExtakeController extends LinearOpMode {
                 // Lead actual ball contact by transportDelay + 8 ms so armature current ramps
                 // right as the ball compresses into the launcher wheel.
                 feedDelayCmd = clamp(medDelay - plantParams.transportDelaySec - 0.008, 0.0, 0.50);
-                // Feed ~60% of ball energy impulse over measured contact duration (conservative
-                // against zero-load overshoot; CUSUM + LQR cleanly closes the remaining 40%).
-                boostVolts = clamp(0.60 * kA * (dropRadS / medContact), 0.0, 4.5);
+                // Feed ~60% of ball energy impulse over measured contact duration, capped at 3.2 V
+                // so full headroom is applied during contact while keeping empty-chute air bump <14 t/s.
+                boostVolts = clamp(0.60 * kA * (dropRadS / medContact), 0.0, 3.2);
             }
 
             // Tune reactive impact Q_vel from true ball deceleration energy (helps EVERY shot,
@@ -2822,10 +2843,17 @@ public class CalibrateExtakeController extends LinearOpMode {
             double vRec = 0.0;
             double vMaxOs = 0.0;
             if (verifyShots != null && !verifyShots.isEmpty()) {
-                vCount = verifyShots.size();
+                List<ShotRecord> validVerify = new ArrayList<>(verifyShots.size());
+                for (ShotRecord sr : verifyShots) {
+                    if (sr.dropTicksS >= 45.0 && sr.recoverySec >= 0.040 && sr.feedDelaySec >= 0.065) {
+                        validVerify.add(sr);
+                    }
+                }
+                if (validVerify.isEmpty()) validVerify.addAll(verifyShots);
+                vCount = validVerify.size();
                 List<Double> vRecs = new ArrayList<>(vCount);
                 List<Double> vOs = new ArrayList<>(vCount);
-                for (ShotRecord sr : verifyShots) {
+                for (ShotRecord sr : validVerify) {
                     vRecs.add(sr.recoverySec);
                     vOs.add(sr.postOvershootTicksS);
                 }
@@ -2833,7 +2861,7 @@ public class CalibrateExtakeController extends LinearOpMode {
                 vMaxOs = max(vOs);
             }
 
-            return new ShotTuneResult(true, baselineShots.size(), medDrop, medRec, maxOs,
+            return new ShotTuneResult(true, validBase.size(), medDrop, medRec, maxOs,
                     medDelay, delayStd, consistent, boostVolts, medContact, feedDelayCmd,
                     recQImp, vCount, vRec, vMaxOs);
         }

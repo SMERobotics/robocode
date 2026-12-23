@@ -141,10 +141,11 @@ public class Configuration {
     public static double EXTAKE_BRAKE_RELEASE_RAD_S = 7.4;
 
     // Stage 3B & 5: Optional turret gyroscopic drag & transfer shot-feed preview
+    // Tuned from 4 real shots: feed delay 237 +- 10 ms, single-ball drop 97 t/s over ~45 ms
     public static double EXTAKE_TURRET_DELTA_DRAG_PER_RAD_S = 0.0;
-    public static double EXTAKE_SHOT_FEED_BOOST_V = 0.0;
-    public static double EXTAKE_SHOT_FEED_PULSE_SEC = 0.030;
-    public static double EXTAKE_SHOT_FEED_DELAY_SEC = 0.0;
+    public static double EXTAKE_SHOT_FEED_BOOST_V = 2.85;
+    public static double EXTAKE_SHOT_FEED_PULSE_SEC = 0.045;
+    public static double EXTAKE_SHOT_FEED_DELAY_SEC = 0.220;
 
     /** Builds an {@link ExtakeController.Params} instance populated from the calibrated constants above. */
     public static ExtakeController.Params buildExtakeParams() {
