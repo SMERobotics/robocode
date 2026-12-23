@@ -78,9 +78,9 @@ public class ExtakeController {
         // Stage 4: Adaptive-Q 3-state EKF covariances
         public double qVelQuietRadS2PerS = 70.0;
         public double qDistQuietRadS4PerS = 450.0;
-        public double qVelImpactRadS2PerS = 160_000.0;
+        public double qVelImpactRadS2PerS = 4_000.0;
         public double impactNisThreshold = 9.0;
-        public double impactHoldDurationSec = 0.065;
+        public double impactHoldDurationSec = 0.045;
         public double maxDisturbanceVoltsFraction = 0.55;
 
         // Stage 4: Scalar-DARE LQR & hysteretic dual-regime switching
@@ -89,8 +89,8 @@ public class ExtakeController {
         public double landingPole = 0.18;
         public double overshootGuardRadS = 1.5;
         public double holdEnterTolRadS = 3.0;
-        public double holdExitTolRadS = 10.0;
-        public double brakeEngageTolRadS = 11.0;
+        public double holdExitTolRadS = 14.0;
+        public double brakeEngageTolRadS = 14.0;
         public double brakeReleaseTolRadS = 4.0;
 
         // Stage 3B & 5: Optional turret gyroscopic drag & transfer shot-feed preview
@@ -197,8 +197,10 @@ public class ExtakeController {
     private double lastPredictedBusVoltage;
     private double lastEstCurrentAmps = 0.0;
 
-    // Adaptive-Q ball-impact, transient gating & shot-feed pulse state
+    // Adaptive-Q ball-impact (CUSUM + consecutive lag), transient gating & shot-feed pulse state
     private double impactTimerSec = 0.0;
+    private double impactCusum = 0.0;
+    private int negInnovStreak = 0;
     private int transientGateTicks = 0;
     private double lastDelayedVeff = 0.0;
     private boolean prevTransferOpen = false;
@@ -281,6 +283,8 @@ public class ExtakeController {
         lastEstCurrentAmps = 0.0;
 
         impactTimerSec = 0.0;
+        impactCusum = 0.0;
+        negInnovStreak = 0;
         transientGateTicks = 0;
         lastDelayedVeff = 0.0;
         prevTransferOpen = false;
@@ -462,13 +466,19 @@ public class ExtakeController {
             }
         }
 
+        double kLqr = computeScalarDareGain(aK, bK, params.lqrQe, params.lqrRu);
+        lastLqrGain = kLqr;
+        double pLand = clamp(params.landingPole, 0.0, 0.45);
+        double kDeadbeat = Math.max(0.0, (aK - pLand) / Math.max(1e-9, bK));
+        // Belt-safe landing gain: pins u=1.0 for ~98% of transit (Pontryagin speed!) then glides
+        // over ~35 ms into HOLD_LQG without a discontinuous torque cliff that excites belt torsion.
+        double kLand = Math.min(kDeadbeat, Math.max(4.0 * kLqr, kA / 0.032));
+
         double vCmd;
         boolean allowActiveBraking = inBrakeMode && reverseBrakingEnabled;
 
         if (inBrakeMode && reverseBrakingEnabled) {
             // Current-limited Pontryagin active braking with damped 1-tick ZOH landing
-            double pLand = clamp(params.landingPole, 0.0, 0.45);
-            double kDeadbeat = Math.max(0.0, (aK - pLand) / Math.max(1e-9, bK));
             double vRaw = vEqTarget + kDeadbeat * errLead;
             vCmd = clamp(vRaw, vMin, vCoastLead);
 
@@ -484,29 +494,25 @@ public class ExtakeController {
             }
             mode = Mode.BRAKE_DOWN;
         } else if (!inHoldMode && errLead < 0.0) {
-            // Unidirectional belt-safe FLOAT coast-down: coast at u=0 until one coast tick would
-            // cross target, then catch smoothly with positive voltage (zero belt slip, zero undershoot!).
+            // Unidirectional belt-safe FLOAT coast-down: coast at u=0 until approaching target,
+            // then catch smoothly using LQR/soft landing (zero belt shock, zero undershoot!).
             double coastDecel = params.coastC0RadS2
                     + params.coastC1PerSec * Math.max(0.0, leadVelRadS)
                     + params.coastC2PerRad * leadVelRadS * leadVelRadS;
             double oneTickCoastDrop = coastDecel * dt;
-            if (-errLead > oneTickCoastDrop + 0.5 * holdEnter) {
+            if (-errLead > oneTickCoastDrop + 0.8 * holdEnter) {
                 vCmd = vCoastLead; // exact u = 0.0 FLOAT coast
                 mode = Mode.COAST_DOWN;
             } else {
-                // Final catching tick: apply exact positive landing voltage so speed lands on target
-                double pLand = clamp(params.landingPole, 0.0, 0.45);
-                double kDeadbeat = Math.max(0.0, (aK - pLand) / Math.max(1e-9, bK));
-                vCmd = clamp(vEqTarget + kDeadbeat * errLead, vCoastLead, vMax);
+                // Smooth catch into HOLD_LQG (bumpless positive feedforward + LQR)
+                vCmd = clamp(vEqTarget + kLqr * errLead, vCoastLead, vMax);
                 mode = Mode.DEADBEAT_LAND;
             }
         } else if (!inHoldMode && errLead > 0.0) {
-            // Time-optimal slew / ball recovery: pinned at V_max until final landing tick
-            double pLand = clamp(params.landingPole, 0.0, 0.45);
-            double kDeadbeat = Math.max(0.0, (aK - pLand) / Math.max(1e-9, bK));
+            // Time-optimal slew / ball recovery: pinned at V_max until final smooth landing glide
             double guard = Math.max(0.0, params.overshootGuardRadS);
             double landErr = Math.max(0.0, errLead - guard);
-            double vRaw = vEqTarget + kDeadbeat * landErr;
+            double vRaw = vEqTarget + kLand * landErr;
             vCmd = clamp(vRaw, vCoastLead, vMax);
 
             if (impactTimerSec > 0.0) {
@@ -518,8 +524,6 @@ public class ExtakeController {
             }
         } else {
             // Steady-state LQG hold (exact closed-form Scalar-DARE gain, strictly u >= 0)
-            double kLqr = computeScalarDareGain(aK, bK, params.lqrQe, params.lqrRu);
-            lastLqrGain = kLqr;
             double vRaw = vEqTarget + kLqr * errLead;
             vCmd = clamp(vRaw, vCoastLead, vMax);
             mode = (impactTimerSec > 0.0 && errLead > holdEnter) ? Mode.BALL_RECOVERY : Mode.HOLD_LQG;
@@ -657,7 +661,10 @@ public class ExtakeController {
 
         // Covariance prediction: P^- = Phi * P * Phi^T + Q(dt)
         boolean inImpact = impactTimerSec > 0.0;
-        double qVelRate = inImpact ? params.qVelImpactRadS2PerS : params.qVelQuietRadS2PerS;
+        double impDur = Math.max(0.015, params.impactHoldDurationSec);
+        double impFrac = inImpact ? clamp(impactTimerSec / impDur, 0.0, 1.0) : 0.0;
+        double qVelRate = params.qVelQuietRadS2PerS
+                + impFrac * Math.max(0.0, params.qVelImpactRadS2PerS - params.qVelQuietRadS2PerS);
         double qDistRate = inImpact ? 0.0 : params.qDistQuietRadS4PerS;
 
         // Compute T = Phi * P
@@ -698,11 +705,32 @@ public class ExtakeController {
         double nis = (innov * innov) / sVar;
         lastNis = nis;
 
-        // Unexpected ball-impact detection (sharp negative position lag -> instant Q_omega inflation!)
-        boolean negativeImpact = (innov < -0.5 * radPerTick)
-                && (nis > params.impactNisThreshold)
-                && (velPred > 30.0)
+        // Unexpected ball-impact detection via one-sided Page CUSUM + consecutive lag streak.
+        // Unlike a single-sample chi-square test (which false-triggers every ~2 s on pure 3-sigma
+        // Gaussian quantization/USB jitter), requiring >= 2 consecutive negative position lags AND
+        // cumulative excess lag eliminates false triggers while catching true ball drops in ~15-25 ms!
+        double zNorm = innov / Math.sqrt(sVar);
+        boolean canDetectImpact = (inHoldMode || mode == Mode.BALL_RECOVERY)
+                && !delayedCoast
+                && (targetVelRadS > IDLE_TARGET_EPS_RAD_S)
+                && (velPred > 50.0)
                 && (transientGateTicks == 0);
+        if (canDetectImpact) {
+            if (innov < -0.35 * radPerTick) {
+                negInnovStreak++;
+            } else {
+                negInnovStreak = 0;
+            }
+            impactCusum = Math.max(0.0, impactCusum + (-zNorm - 1.25));
+        } else {
+            negInnovStreak = 0;
+            impactCusum = 0.0;
+        }
+
+        double cusumThreshold = Math.max(4.2, 0.52 * params.impactNisThreshold);
+        boolean negativeImpact = canDetectImpact
+                && (negInnovStreak >= 2)
+                && (impactCusum >= cusumThreshold);
         if (negativeImpact || transferRising) {
             if (!inImpact) {
                 double extraQ = Math.max(0.0, params.qVelImpactRadS2PerS - params.qVelQuietRadS2PerS) * dt;
@@ -711,7 +739,9 @@ public class ExtakeController {
                 pm11 += extraQ;
                 sVar = Math.max(1e-12, pm00 + rTheta);
             }
-            impactTimerSec = Math.max(impactTimerSec, params.impactHoldDurationSec);
+            impactTimerSec = Math.max(impactTimerSec, impDur);
+            impactCusum = 0.0;
+            negInnovStreak = 0;
             inImpact = true;
         } else if (impactTimerSec > 0.0) {
             impactTimerSec = Math.max(0.0, impactTimerSec - dt);

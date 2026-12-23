@@ -68,7 +68,7 @@ public class CalibrateTurretController extends LinearOpMode {
 
     // Pre-start configurable options
     private boolean runFlywheelPass = true;
-    private int flywheelTargetTicksPerSec = 1300;
+    private int flywheelTargetTicksPerSec = 1400;
     private boolean runLiveVerification = true;
     private double maxDynamicStepPower = 0.95;
 
