@@ -111,6 +111,14 @@ public class DeviceTurret extends Device {
         }
     }
 
+    public static double getHeadingTarget() {
+        return heading;
+    }
+
+    public static double getUnresolvedHeadingTarget() {
+        return controller.getResolvedTargetDeg();
+    }
+
     public static void setEnabled(boolean isEnabled) {
         enabled = isEnabled;
     }
