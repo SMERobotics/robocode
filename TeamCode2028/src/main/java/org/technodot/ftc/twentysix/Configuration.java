@@ -97,41 +97,42 @@ public class Configuration {
 
     // =========================================================================
     // Extake Time-Optimal + CCM/DCM + Adaptive-Q EKF Controller Parameters
-    // Calibrated from live robot run via CalibrateExtakeController (Page 1-4 verified).
+    // Final multi-run consensus across 6 robot calibrations (cold/warm, 12.5-13.2 V).
     // =========================================================================
     public static double EXTAKE_TICKS_PER_REV = 28.0;
 
     // Stage 1: Electrical-free FLOAT coast-down drag ratios (rad/s^2, 1/s, 1/rad)
-    public static double EXTAKE_COAST_C0_RAD_S2 = 43.780;
-    public static double EXTAKE_COAST_C1_PER_SEC = 0.0977;
+    public static double EXTAKE_COAST_C0_RAD_S2 = 42.750;
+    public static double EXTAKE_COAST_C1_PER_SEC = 0.0900;
     public static double EXTAKE_COAST_C2_PER_RAD = 0.0;
 
     // Stage 2A: Pure-CCM electrical & inertial constants (SI: V, rad, s, Ohm)
-    public static double EXTAKE_KA_V_PER_RAD_S2 = 0.04446;
-    public static double EXTAKE_KE_V_PER_RAD_S = 0.01898;
-    public static double EXTAKE_VBRUSH_V = 1.011;
-    public static double EXTAKE_ARMATURE_OHM = 1.11;
-    public static double EXTAKE_BATTERY_OHM = 0.163;
+    public static double EXTAKE_KA_V_PER_RAD_S2 = 0.04725;
+    public static double EXTAKE_KE_V_PER_RAD_S = 0.01902;
+    public static double EXTAKE_VBRUSH_V = 0.905;
+    public static double EXTAKE_ARMATURE_OHM = 1.15;
+    public static double EXTAKE_BATTERY_OHM = 0.164;
 
-    // Stage 2B & 3A: VNH5050 CCM/DCM actuator & braking model (0 A brake = belt-safe FLOAT coast!)
-    public static double EXTAKE_DCM_GAMMA = 1.5981;
-    public static double EXTAKE_DIODE_DROP_V = 0.40;
+    // Stage 2B & 3A: VNH5050 CCM/DCM actuator & braking model (0 A = belt-safe FLOAT coast;
+    // Runs 3-4 also verified 6.0 A active plugging at Vd_rev=0.05 V with slip=false if desired)
+    public static double EXTAKE_DCM_GAMMA = 2.20;
+    public static double EXTAKE_DIODE_DROP_V = 0.72;
     public static boolean EXTAKE_DCM_FAST_DECAY = false;
-    public static double EXTAKE_REV_BRAKE_DIODE_V = 0.90;
+    public static double EXTAKE_REV_BRAKE_DIODE_V = 0.05;
 
     // Timing, current caps & empirical 28-CPR noise model
-    public static double EXTAKE_TRANSPORT_DELAY_SEC = 0.0053;
+    public static double EXTAKE_TRANSPORT_DELAY_SEC = 0.0055;
     public static double EXTAKE_MAX_ACCEL_CURRENT_A = 14.0;
     public static double EXTAKE_MAX_BRAKE_CURRENT_A = 0.0;
     public static double EXTAKE_BULK_JITTER_SEC = 0.00026;
-    public static double EXTAKE_HALL_NOISE_RAD = 0.018;
+    public static double EXTAKE_HALL_NOISE_RAD = 0.019;
 
     // Stage 4: Adaptive-Q EKF, Scalar-DARE LQR & hysteretic switching thresholds
     public static double EXTAKE_Q_VEL_QUIET = 25.0;
     public static double EXTAKE_Q_DIST_QUIET = 120.0;
     public static double EXTAKE_Q_VEL_IMPACT = 1_500.0;
     public static double EXTAKE_LQR_QE = 1.0;
-    public static double EXTAKE_LQR_RU = 25.52;
+    public static double EXTAKE_LQR_RU = 23.0;
     public static double EXTAKE_LANDING_POLE = 0.18;
     public static double EXTAKE_OVERSHOOT_GUARD_RAD_S = 1.15;
     public static double EXTAKE_HOLD_ENTER_RAD_S = 3.0;
