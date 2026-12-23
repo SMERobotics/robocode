@@ -1,0 +1,2557 @@
+package org.technodot.ftc.twentysix.tests;
+
+import com.qualcomm.hardware.lynx.LynxModule;
+import com.qualcomm.robotcore.eventloop.opmode.LinearOpMode;
+import com.qualcomm.robotcore.eventloop.opmode.TeleOp;
+import com.qualcomm.robotcore.hardware.DcMotor;
+import com.qualcomm.robotcore.hardware.DcMotorEx;
+import com.qualcomm.robotcore.hardware.Servo;
+import com.qualcomm.robotcore.hardware.VoltageSensor;
+import com.qualcomm.robotcore.util.ElapsedTime;
+import com.qualcomm.robotcore.util.Range;
+import com.qualcomm.robotcore.util.RobotLog;
+
+import org.firstinspires.ftc.robotcore.external.navigation.CurrentUnit;
+import org.technodot.ftc.twentysix.Configuration;
+import org.technodot.ftc.twentysix.common.Alliance;
+import org.technodot.ftc.twentysix.robocore.DeviceEncoder;
+import org.technodot.ftc.twentysix.robocore.DeviceExtake;
+import org.technodot.ftc.twentysix.roboctrl.ExtakeController;
+
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Locale;
+
+/**
+ * Self-contained autonomous system-identification & live closed-loop verification OpMode for
+ * {@link ExtakeController} on a goBILDA 5203 Series 6000 RPM (28 CPR) shooter connected to a
+ * REV Control Hub.
+ *
+ * <p>Decoupled identification stages:
+ * <ol>
+ *   <li>Stage 0: Polarity, encoder health, thermal warm-up, rest {@code V_oc}, and loop cadence.</li>
+ *   <li>Stage 1: Pure {@code FLOAT} coast-down ({@code u = 0, I == 0}) isolating electrical-free
+ *       mechanical drag ratios {@code (c0, c1, c2)} via Huber-IRLS integral-form regression.</li>
+ *   <li>Stage 2A: Pure CCM full-on steps ({@code u = 1.0}) separating {@code (kA, kE, V_brush)},
+ *       effective transport delay {@code tau_eff}, {@code R_batt}, and {@code R_eff}.</li>
+ *   <li>Stage 2B: Current-capped active reverse braking ({@code u < 0}) identifying
+ *       {@code reverseBrakeDiodeDropVolts} and checking for belt slip.</li>
+ *   <li>Stage 3A: Steady-state PWM staircase identifying VNH5050 CCM/DCM {@code (gamma, V_D)}
+ *       (slow-decay vs. fast-decay vs. linear CCM), empirical sensor noise decomposition
+ *       {@code (sigma_t_bulk, sigma_Hall)}, and Goertzel harmonic/resonance spectrum.</li>
+ *   <li>Stage 3B (optional): Turret-slew gyroscopic drag coupling check.</li>
+ *   <li>Stage 4: Closed-form EKF/LQR synthesis, empirical hold-chatter guard, and live step
+ *       verification benchmarked against the exact Pontryagin lower bound {@code T*}.</li>
+ *   <li>Stage 5 (optional): Interactive live ball-shot tuning via {@code servoTransfer}
+ *       measuring {@code deltaOmega_drop}, recovery time, and {@code shotFeedBoostVolts}.</li>
+ * </ol>
+ */
+@TeleOp(name = "CalibrateExtakeController", group = "TechnoCode")
+public class CalibrateExtakeController extends LinearOpMode {
+
+    private static final String TAG = "CalibrateExtakeCtrl";
+    private static final double TICKS_PER_REV = DeviceExtake.FLYWHEEL_TICKS_PER_REV;
+    private static final double TWO_PI = 2.0 * Math.PI;
+    private static final double RAD_PER_TICK = TWO_PI / TICKS_PER_REV;
+    private static final double MIN_SAFE_VOLTAGE = 8.0;
+    private static final long VOLTAGE_CACHE_NS = 25_000_000L; // 40 Hz
+
+    // Pre-start configurable options
+    private boolean runInteractiveBallStage = false;
+    private boolean runTurretCouplingStage = false;
+    private int verifyTargetTicksPerSec = 1600;
+    private double maxBrakeCurrentAmps = 12.0;
+    private boolean quickWarmup = false;
+
+    // Hardware references
+    private List<LynxModule> lynxModules;
+    private VoltageSensor voltageSensor;
+    private DcMotorEx motorExtake;
+    private Servo servoTransfer;
+    private DcMotorEx motorTurret;
+    private DeviceEncoder deviceEncoder;
+
+    private double restVocVolts = 12.0;
+    private double cachedBusVoltage = 12.0;
+    private long lastVoltageReadNs = 0L;
+
+    @Override
+    public void runOpMode() {
+        try {
+            initializeHardware();
+            waitForStartWithMenu();
+            if (!opModeIsActive()) return;
+
+            // Stage 0: Polarity, warm-up, rest V_oc, and bulk-loop cadence
+            Stage0Result stage0 = runStage0SanityAndWarmup();
+            if (!opModeIsActive()) return;
+
+            // Stage 1: Electrical-free FLOAT coast-down -> (c0, c1, c2)
+            CoastFitResult coast = runStage1FloatCoastDown();
+            if (!opModeIsActive()) return;
+
+            // Stage 2A: Pure CCM full-on steps (u = 1.0) -> (kA, kE, vBrush, tauEff, rBatt, rEff)
+            CcmFitResult ccm = runStage2ACcmSteps(coast);
+            if (!opModeIsActive()) return;
+
+            // Stage 2B: Current-capped reverse active braking verification
+            BrakeFitResult brake = runStage2BActiveBraking(coast, ccm);
+            if (!opModeIsActive()) return;
+
+            // Stage 3A: Steady-state PWM staircase -> VNH5050 DCM (gamma, V_D) + noise & spectrum
+            DcmNoiseResult dcmNoise = runStage3ADcmAndNoise(coast, ccm);
+            if (!opModeIsActive()) return;
+
+            // Stage 3B (optional): Turret-slew gyroscopic bearing drag coupling
+            TurretCouplingResult turretCoupling = runTurretCouplingStage
+                    ? runStage3BTurretCoupling(coast, ccm, dcmNoise)
+                    : TurretCouplingResult.disabled();
+            if (!opModeIsActive()) return;
+
+            // Stage 4A: Synthesize closed-form optimal ExtakeController.Params
+            CalibrationResult result = CalibrationMath.synthesizeCalibration(
+                    stage0, coast, ccm, brake, dcmNoise, turretCoupling, maxBrakeCurrentAmps
+            );
+
+            // Stage 4B: Live closed-loop step verification + empirical chatter trim
+            VerifySummary verify = runStage4LiveVerification(result);
+            if (!opModeIsActive()) return;
+
+            // Stage 5 (optional): Interactive ball-shot tuning via servoTransfer
+            ShotTuneResult shotTune = runInteractiveBallStage
+                    ? runStage5InteractiveShotTuning(result.params)
+                    : ShotTuneResult.disabled();
+            if (shotTune.enabled) {
+                result.params.shotFeedBoostVolts = shotTune.shotFeedBoostVolts;
+                result.params.shotFeedPulseSec = shotTune.shotFeedPulseSec;
+            }
+
+            stopAllMotors();
+            String snippet = CalibrationMath.formatConfigurationSnippet(result, verify, shotTune);
+            RobotLog.ii(TAG, "\n" + snippet);
+
+            int page = 0;
+            boolean prevA = false;
+            boolean prevB = false;
+            while (opModeIsActive()) {
+                if (gamepad1.a && !prevA) page = (page + 1) % 4;
+                if (gamepad1.b && !prevB) break;
+                prevA = gamepad1.a;
+                prevB = gamepad1.b;
+
+                displayResultsPage(page, result, verify, shotTune);
+                sleep(40);
+            }
+        } catch (CalibrationAbortException abort) {
+            stopAllMotors();
+            RobotLog.ee(TAG, "CALIBRATION ABORTED: " + abort.getMessage());
+            while (opModeIsActive()) {
+                telemetry.addData("CALIBRATION ABORTED", abort.getMessage());
+                telemetry.addLine("Extake safely coasted to stop. Press STOP to exit.");
+                telemetry.update();
+                sleep(50);
+            }
+        } finally {
+            stopAllMotors();
+        }
+    }
+
+    // =========================================================================
+    // Initialization & Pre-Start Menu
+    // =========================================================================
+    private void initializeHardware() {
+        telemetry.addData("Phase", "INIT - Configuring Control Hub & motorExtake...");
+        telemetry.update();
+
+        lynxModules = hardwareMap.getAll(LynxModule.class);
+        for (LynxModule module : lynxModules) {
+            module.setBulkCachingMode(LynxModule.BulkCachingMode.MANUAL);
+        }
+
+        voltageSensor = null;
+        for (VoltageSensor vs : hardwareMap.voltageSensor) {
+            if (vs != null) {
+                voltageSensor = vs;
+                break;
+            }
+        }
+
+        motorExtake = hardwareMap.get(DcMotorEx.class, "motorExtake");
+        motorExtake.setDirection(DcMotorEx.Direction.REVERSE);
+        motorExtake.setZeroPowerBehavior(DcMotor.ZeroPowerBehavior.FLOAT);
+        motorExtake.setMode(DcMotor.RunMode.RUN_WITHOUT_ENCODER);
+        motorExtake.setPower(0.0);
+
+        servoTransfer = null;
+        try {
+            servoTransfer = hardwareMap.get(Servo.class, "servoTransfer");
+            servoTransfer.setPosition(Configuration.INTAKE_TRANSFER_POSITION_CLOSED);
+        } catch (Exception ignored) {
+            servoTransfer = null;
+        }
+
+        motorTurret = null;
+        try {
+            motorTurret = hardwareMap.get(DcMotorEx.class, "motorTurret");
+            motorTurret.setDirection(DcMotorEx.Direction.REVERSE);
+            motorTurret.setZeroPowerBehavior(DcMotor.ZeroPowerBehavior.BRAKE);
+            motorTurret.setMode(DcMotor.RunMode.RUN_WITHOUT_ENCODER);
+            motorTurret.setPower(0.0);
+        } catch (Exception ignored) {
+            motorTurret = null;
+        }
+
+        clearHubCaches();
+        restVocVolts = readVoltage(true);
+    }
+
+    private void waitForStartWithMenu() {
+        boolean prevX = false;
+        boolean prevY = false;
+        boolean prevB = false;
+        boolean prevUp = false;
+        boolean prevDown = false;
+        boolean prevLb = false;
+        boolean prevRb = false;
+
+        while (!isStarted() && !isStopRequested()) {
+            if (gamepad1.x && !prevX) runInteractiveBallStage = !runInteractiveBallStage;
+            if (gamepad1.y && !prevY) runTurretCouplingStage = !runTurretCouplingStage;
+            if (gamepad1.b && !prevB) quickWarmup = !quickWarmup;
+            if (gamepad1.dpad_up && !prevUp) {
+                verifyTargetTicksPerSec = Math.min(2400, verifyTargetTicksPerSec + 100);
+            }
+            if (gamepad1.dpad_down && !prevDown) {
+                verifyTargetTicksPerSec = Math.max(1000, verifyTargetTicksPerSec - 100);
+            }
+            if (gamepad1.right_bumper && !prevRb) {
+                maxBrakeCurrentAmps = Math.min(14.0, Math.round((maxBrakeCurrentAmps + 1.0) * 10.0) / 10.0);
+            }
+            if (gamepad1.left_bumper && !prevLb) {
+                maxBrakeCurrentAmps = Math.max(6.0, Math.round((maxBrakeCurrentAmps - 1.0) * 10.0) / 10.0);
+            }
+
+            prevX = gamepad1.x;
+            prevY = gamepad1.y;
+            prevB = gamepad1.b;
+            prevUp = gamepad1.dpad_up;
+            prevDown = gamepad1.dpad_down;
+            prevLb = gamepad1.left_bumper;
+            prevRb = gamepad1.right_bumper;
+
+            clearHubCaches();
+            restVocVolts = readVoltage(true);
+
+            telemetry.addData("Status", "READY (empty chute! clear flywheel!)");
+            telemetry.addData("Battery V_oc", "%.2f V | Raw Ticks=%d",
+                    restVocVolts, motorExtake.getCurrentPosition());
+            telemetry.addLine("----------------------------------------");
+            telemetry.addData("Verify Target [U/D]", "%d ticks/s (%.0f RPM)",
+                    verifyTargetTicksPerSec, (verifyTargetTicksPerSec / TICKS_PER_REV) * 60.0);
+            telemetry.addData("Max Brake I [LB/RB]", "%.1f A", maxBrakeCurrentAmps);
+            telemetry.addData("Warmup [B]", quickWarmup ? "QUICK (5 s)" : "NORMAL (15 s)");
+            telemetry.addData("Stage 3B Turret [Y]", runTurretCouplingStage ? "ENABLED" : "SKIPPED");
+            telemetry.addData("Stage 5 Shots [X]", (runInteractiveBallStage && servoTransfer != null)
+                    ? "ENABLED (interactive)" : (runInteractiveBallStage ? "NO SERVO!" : "SKIPPED"));
+            telemetry.addLine("Press START to begin autonomous calibration.");
+            telemetry.update();
+            sleep(30);
+        }
+    }
+
+    // =========================================================================
+    // Stage 0: Polarity, Encoder Health, Warm-Up & Loop Cadence
+    // =========================================================================
+    private Stage0Result runStage0SanityAndWarmup() {
+        telemetry.addData("Phase", "Stage 0: Polarity & encoder check...");
+        telemetry.update();
+
+        restVocVolts = readVoltage(true);
+        if (restVocVolts < 9.5) {
+            throw new CalibrationAbortException(String.format(Locale.US,
+                    "Rest battery voltage %.2f V is too low (< 9.5 V). Charge battery first!", restVocVolts));
+        }
+
+        clearHubCaches();
+        int startTicks = motorExtake.getCurrentPosition();
+
+        // Brief +0.25 pulse to verify connected encoder and positive polarity
+        ElapsedTime timer = new ElapsedTime();
+        motorExtake.setPower(0.25);
+        while (opModeIsActive() && timer.seconds() < 0.35) {
+            clearHubCaches();
+            checkVoltageOrAbort(readVoltage(false));
+            sleep(5);
+        }
+        motorExtake.setPower(0.0);
+        clearHubCaches();
+        int deltaTicks = motorExtake.getCurrentPosition() - startTicks;
+
+        if (Math.abs(deltaTicks) < 8) {
+            throw new CalibrationAbortException(String.format(Locale.US,
+                    "Extake encoder barely moved on +0.25 power (dTicks=%d). Check encoder cable/port.", deltaTicks));
+        }
+        if (deltaTicks < 0) {
+            throw new CalibrationAbortException(String.format(Locale.US,
+                    "POLARITY MISMATCH: motorExtake(+0.25) gave negative ticks (dTicks=%d)! "
+                            + "Flip motorExtake direction or encoder wiring.", deltaTicks));
+        }
+
+        // Thermal warm-up at 0.55 duty so winding R_a & bearing grease reflect match temperature
+        double warmupSec = quickWarmup ? 5.0 : 15.0;
+        timer.reset();
+        motorExtake.setPower(0.55);
+        int loopCount = 0;
+        double loopStartSec = 0.0;
+        double lastTelemSec = -1.0;
+
+        while (opModeIsActive() && timer.seconds() < warmupSec) {
+            double now = timer.seconds();
+            clearHubCaches();
+            int ticks = motorExtake.getCurrentPosition();
+            double vBus = readVoltage(false);
+            checkVoltageOrAbort(vBus);
+
+            if (now > 1.0) {
+                if (loopCount == 0) loopStartSec = now;
+                loopCount++;
+            }
+
+            if (now - lastTelemSec > 0.15) {
+                lastTelemSec = now;
+                telemetry.addData("Phase", "Stage 0: Thermal warm-up (%.1f / %.0f s)", now, warmupSec);
+                telemetry.addData("State", "vel=%.0f ticks/s | V=%.2f V | ticks=%d",
+                        motorExtake.getVelocity(), vBus, ticks);
+                telemetry.update();
+            }
+        }
+        motorExtake.setPower(0.0);
+
+        double meanDt = (loopCount > 20) ? ((warmupSec - loopStartSec) / loopCount) : 0.005;
+        waitUntilFlywheelStopped("Stage 0: Coasting to rest");
+        restVocVolts = readVoltage(true);
+
+        return new Stage0Result(true, restVocVolts, meanDt, deltaTicks);
+    }
+
+    // =========================================================================
+    // Stage 1: Electrical-Free FLOAT Coast-Down (u = 0, I == 0)
+    // =========================================================================
+    private CoastFitResult runStage1FloatCoastDown() {
+        List<List<TimeSample>> coastTraces = new ArrayList<>();
+
+        for (int pass = 1; pass <= 2 && opModeIsActive(); pass++) {
+            String label = String.format(Locale.US, "Stage 1: FLOAT coast-down (%d/2)", pass);
+
+            // Spin up cleanly to ~95% speed
+            ElapsedTime spinTimer = new ElapsedTime();
+            motorExtake.setPower(0.95);
+            double lastTelem = -1.0;
+            while (opModeIsActive() && spinTimer.seconds() < 2.2) {
+                clearHubCaches();
+                double vBus = readVoltage(false);
+                checkVoltageOrAbort(vBus);
+                double vel = motorExtake.getVelocity();
+                if (spinTimer.seconds() - lastTelem > 0.15) {
+                    lastTelem = spinTimer.seconds();
+                    telemetry.addData("Phase", label + " - spinning up");
+                    telemetry.addData("Vel", "%.0f ticks/s | V=%.2f", vel, vBus);
+                    telemetry.update();
+                }
+                if (spinTimer.seconds() > 1.4 && vel > 2100.0) break;
+            }
+
+            // Cut to u = 0.0 (FLOAT: I == 0!) and log at full bulk loop speed until stopped
+            motorExtake.setPower(0.0);
+            List<TimeSample> trace = new ArrayList<>(1200);
+            ElapsedTime coastTimer = new ElapsedTime();
+            int stillTicks = 0;
+            clearHubCaches();
+            int prevTicks = motorExtake.getCurrentPosition();
+            lastTelem = -1.0;
+
+            while (opModeIsActive() && coastTimer.seconds() < 8.0) {
+                clearHubCaches();
+                int ticks = motorExtake.getCurrentPosition();
+                double now = coastTimer.seconds();
+                double hwVel = motorExtake.getVelocity();
+                double vBus = readVoltage(false);
+                trace.add(new TimeSample(now, vBus, 0.0, ticks, hwVel, Double.NaN, 0.0));
+
+                if (ticks == prevTicks && now > 0.3) {
+                    stillTicks++;
+                    if (stillTicks >= 25) break;
+                } else {
+                    stillTicks = 0;
+                    prevTicks = ticks;
+                }
+
+                if (now - lastTelem > 0.15) {
+                    lastTelem = now;
+                    telemetry.addData("Phase", label + " - logging coast");
+                    telemetry.addData("State", "t=%.2f s | vel=%.0f ticks/s | n=%d", now, hwVel, trace.size());
+                    telemetry.update();
+                }
+            }
+            coastTraces.add(trace);
+            sleep(150);
+        }
+
+        CoastFitResult result = CalibrationMath.fitCoastDown(coastTraces, TICKS_PER_REV);
+        if (result.windowCount < 8) {
+            throw new CalibrationAbortException("Insufficient coast-down windows collected in Stage 1.");
+        }
+        return result;
+    }
+
+    // =========================================================================
+    // Stage 2A: Pure CCM Full-On Steps (u = 1.0) + Current/Sag Pass
+    // =========================================================================
+    private CcmFitResult runStage2ACcmSteps(CoastFitResult coast) {
+        List<List<TimeSample>> stepTraces = new ArrayList<>();
+        List<TimeSample> currentSamples = new ArrayList<>();
+
+        // Two clean full-rate bulk-only u=1.0 steps for exact kA, kE, vBrush, tauEff
+        for (int pass = 1; pass <= 2 && opModeIsActive(); pass++) {
+            waitUntilFlywheelStopped(String.format(Locale.US, "Stage 2A (%d/2): Settling at rest", pass));
+            double preVoc = readVoltage(true);
+            restVocVolts = 0.5 * (restVocVolts + preVoc);
+
+            List<TimeSample> trace = new ArrayList<>(600);
+            ElapsedTime timer = new ElapsedTime();
+            double lastTelem = -1.0;
+
+            // 50 ms baseline at rest for clean deadtime detection
+            while (opModeIsActive() && timer.seconds() < 0.05) {
+                motorExtake.setPower(0.0);
+                clearHubCaches();
+                int ticks = motorExtake.getCurrentPosition();
+                double now = timer.seconds();
+                trace.add(new TimeSample(now, readVoltage(false), 0.0, ticks, motorExtake.getVelocity(), Double.NaN, 0.0));
+            }
+
+            // Full u = 1.0 step (100% ON = pure CCM, zero PWM switching!)
+            double stepDuration = 2.0;
+            while (opModeIsActive() && timer.seconds() < 0.05 + stepDuration) {
+                motorExtake.setPower(1.0);
+                clearHubCaches();
+                int ticks = motorExtake.getCurrentPosition();
+                double now = timer.seconds();
+                double vBus = readVoltage(false);
+                checkVoltageOrAbort(vBus);
+                double hwVel = motorExtake.getVelocity();
+                trace.add(new TimeSample(now, vBus, 1.0, ticks, hwVel, Double.NaN, 0.0));
+
+                if (now - lastTelem > 0.15) {
+                    lastTelem = now;
+                    telemetry.addData("Phase", "Stage 2A: Pure CCM u=1.0 step (%d/2)", pass);
+                    telemetry.addData("State", "t=%.2f s | vel=%.0f ticks/s | V=%.2f V", now, hwVel, vBus);
+                    telemetry.update();
+                }
+            }
+            motorExtake.setPower(0.0);
+            stepTraces.add(trace);
+        }
+
+        // Dedicated current + live voltage sag pass (separate from fast bulk timing pass)
+        if (opModeIsActive()) {
+            waitUntilFlywheelStopped("Stage 2A: Settling before current/sag pass");
+            double vocBefore = readVoltage(true);
+            restVocVolts = vocBefore;
+            ElapsedTime timer = new ElapsedTime();
+            motorExtake.setPower(1.0);
+            while (opModeIsActive() && timer.seconds() < 1.6) {
+                clearHubCaches();
+                int ticks = motorExtake.getCurrentPosition();
+                double now = timer.seconds();
+                double vBus = readVoltage(true); // live ADC to capture instantaneous sag
+                double amps = motorExtake.getCurrent(CurrentUnit.AMPS);
+                double hwVel = motorExtake.getVelocity();
+                checkVoltageOrAbort(vBus);
+                currentSamples.add(new TimeSample(now, vBus, 1.0, ticks, hwVel, amps, 0.0));
+            }
+            motorExtake.setPower(0.0);
+        }
+
+        CcmFitResult result = CalibrationMath.fitCcmSteps(coast, stepTraces, currentSamples, restVocVolts, TICKS_PER_REV);
+        if (result.windowCount < 8) {
+            throw new CalibrationAbortException("Insufficient CCM step windows collected in Stage 2A.");
+        }
+        return result;
+    }
+
+    // =========================================================================
+    // Stage 2B: Current-Capped Active Reverse Braking Characterization (u < 0)
+    // =========================================================================
+    private BrakeFitResult runStage2BActiveBraking(CoastFitResult coast, CcmFitResult ccm) {
+        List<List<TimeSample>> brakeTraces = new ArrayList<>();
+        double[] desiredNegPowers = {-0.08, -0.22, -0.40};
+        double targetSpinRadS = 1800.0 * RAD_PER_TICK;
+
+        for (double reqPower : desiredNegPowers) {
+            if (!opModeIsActive()) break;
+
+            // Spin up to ~1800 ticks/s
+            ElapsedTime spinTimer = new ElapsedTime();
+            motorExtake.setPower(0.85);
+            while (opModeIsActive() && spinTimer.seconds() < 2.2) {
+                clearHubCaches();
+                double velRadS = motorExtake.getVelocity() * RAD_PER_TICK;
+                checkVoltageOrAbort(readVoltage(false));
+                if (velRadS >= targetSpinRadS) break;
+            }
+
+            // Compute safe current-capped reverse power at current speed
+            double vBusNow = readVoltage(true);
+            double wStart = Math.max(50.0, motorExtake.getVelocity() * RAD_PER_TICK);
+            double eStart = ccm.kE * wStart + ccm.vBrush;
+            double vMinSafe = Math.max(-vBusNow, eStart - maxBrakeCurrentAmps * ccm.rEffOhms);
+            double safeNegPower = Math.max(reqPower, Range.clip((vMinSafe - 0.7) / (vBusNow + 0.7), -0.85, -0.02));
+
+            // Apply reverse braking pulse down to ~600 ticks/s (never crossing 0!)
+            List<TimeSample> trace = new ArrayList<>(300);
+            ElapsedTime timer = new ElapsedTime();
+            double lastTelem = -1.0;
+
+            while (opModeIsActive() && timer.seconds() < 0.75) {
+                clearHubCaches();
+                int ticks = motorExtake.getCurrentPosition();
+                double now = timer.seconds();
+                double hwVel = motorExtake.getVelocity();
+                double vBus = readVoltage(false);
+                checkVoltageOrAbort(vBus);
+
+                if (hwVel < 650.0) {
+                    motorExtake.setPower(0.0);
+                    trace.add(new TimeSample(now, vBus, 0.0, ticks, hwVel, Double.NaN, 0.0));
+                    break;
+                }
+
+                // Dynamically enforce current limit as speed drops
+                double wCur = hwVel * RAD_PER_TICK;
+                double eCur = ccm.kE * wCur + ccm.vBrush;
+                double vMinDyn = Math.max(-vBus, eCur - maxBrakeCurrentAmps * ccm.rEffOhms);
+                double uBrake = Math.max(safeNegPower, Range.clip((vMinDyn - 0.7) / (vBus + 0.7), -0.85, -0.02));
+                motorExtake.setPower(uBrake);
+                trace.add(new TimeSample(now, vBus, uBrake, ticks, hwVel, Double.NaN, 0.0));
+
+                if (now - lastTelem > 0.12) {
+                    lastTelem = now;
+                    telemetry.addData("Phase", "Stage 2B: Active braking pulse u=%.2f", uBrake);
+                    telemetry.addData("State", "vel=%.0f ticks/s | V=%.2f V", hwVel, vBus);
+                    telemetry.update();
+                }
+            }
+            motorExtake.setPower(0.0);
+            brakeTraces.add(trace);
+            sleep(120);
+        }
+
+        return CalibrationMath.fitActiveBraking(coast, ccm, brakeTraces, TICKS_PER_REV);
+    }
+
+    // =========================================================================
+    // Stage 3A: Steady-State DCM Staircase + Noise & Spectrum Decomposition
+    // =========================================================================
+    private DcmNoiseResult runStage3ADcmAndNoise(CoastFitResult coast, CcmFitResult ccm) {
+        double[] duties = {0.10, 0.15, 0.22, 0.30, 0.42, 0.55, 0.70, 0.85, 1.00};
+        List<List<TimeSample>> plateauTraces = new ArrayList<>();
+
+        for (double duty : duties) {
+            if (!opModeIsActive()) break;
+            List<TimeSample> trace = new ArrayList<>(500);
+            ElapsedTime timer = new ElapsedTime();
+            motorExtake.setPower(duty);
+            double lastTelem = -1.0;
+
+            // 1.60 s settle (deep DCM has slow time constant) + 0.80 s full-rate steady capture
+            while (opModeIsActive() && timer.seconds() < 2.40) {
+                clearHubCaches();
+                int ticks = motorExtake.getCurrentPosition();
+                double now = timer.seconds();
+                double vBus = readVoltage(false);
+                checkVoltageOrAbort(vBus);
+                double hwVel = motorExtake.getVelocity();
+                trace.add(new TimeSample(now, vBus, duty, ticks, hwVel, Double.NaN, 0.0));
+
+                if (now - lastTelem > 0.15) {
+                    lastTelem = now;
+                    telemetry.addData("Phase", "Stage 3A: DCM staircase u=%.2f", duty);
+                    telemetry.addData("State", "t=%.2f s | vel=%.0f ticks/s | V=%.2f V", now, hwVel, vBus);
+                    telemetry.update();
+                }
+            }
+            // Capture 3 end-of-plateau current samples for diagnostic cross-check
+            double meanCurrent = 0.0;
+            for (int k = 0; k < 3; k++) {
+                meanCurrent += motorExtake.getCurrent(CurrentUnit.AMPS);
+            }
+            meanCurrent /= 3.0;
+            if (!trace.isEmpty()) {
+                TimeSample last = trace.get(trace.size() - 1);
+                trace.set(trace.size() - 1, new TimeSample(
+                        last.tSec, last.busVoltage, last.powerCmd,
+                        last.encoderTicks, last.hwVelTicksPerSec, meanCurrent, 0.0));
+            }
+            plateauTraces.add(trace);
+        }
+        motorExtake.setPower(0.0);
+
+        return CalibrationMath.fitDcmAndNoise(coast, ccm, plateauTraces, TICKS_PER_REV);
+    }
+
+    // =========================================================================
+    // Stage 3B (Optional): Turret-Slew Gyroscopic Bearing Drag Coupling
+    // =========================================================================
+    private TurretCouplingResult runStage3BTurretCoupling(
+            CoastFitResult coast, CcmFitResult ccm, DcmNoiseResult dcmNoise
+    ) {
+        if (motorTurret == null) {
+            return TurretCouplingResult.disabled();
+        }
+        try {
+            deviceEncoder = new DeviceEncoder();
+            deviceEncoder.setup(hardwareMap, telemetry, Alliance.BLUE);
+            deviceEncoder.init();
+            if (!DeviceEncoder.isConnected() || !DeviceEncoder.seedBlocking(1500)) {
+                return TurretCouplingResult.disabled();
+            }
+            DeviceEncoder.read();
+            if (Math.abs(DeviceEncoder.getPosition()) > 95.0) {
+                return TurretCouplingResult.disabled();
+            }
+        } catch (Exception e) {
+            return TurretCouplingResult.disabled();
+        }
+
+        // Hold flywheel steady at verification speed with a preliminary controller
+        ExtakeController.Params prelim = CalibrationMath.synthesizeCalibration(
+                new Stage0Result(true, restVocVolts, ccm.meanDtSec, 20),
+                coast, ccm, BrakeFitResult.untested(), dcmNoise, TurretCouplingResult.disabled(),
+                maxBrakeCurrentAmps
+        ).params;
+        ExtakeController ctrl = new ExtakeController(prelim);
+        ctrl.setTargetVelocityTicksPerSec(verifyTargetTicksPerSec);
+
+        // Settle flywheel for 1.5 s with turret stationary
+        ElapsedTime timer = new ElapsedTime();
+        double prevSec = 0.0;
+        double statVdSum = 0.0;
+        int statN = 0;
+
+        while (opModeIsActive() && timer.seconds() < 1.8) {
+            clearHubCaches();
+            int ticks = motorExtake.getCurrentPosition();
+            double now = timer.seconds();
+            double dt = Math.max(0.001, now - prevSec);
+            prevSec = now;
+            double u = ctrl.update(ticks, readVoltage(false), dt);
+            motorExtake.setPower(u);
+            if (now > 1.1) {
+                statVdSum += ctrl.getEstimatedDisturbanceVolts();
+                statN++;
+            }
+        }
+        double baselineVd = (statN > 0) ? (statVdSum / statN) : 0.0;
+
+        // Gentle safe turret oscillations inside +/-95 deg while logging flywheel disturbance shift
+        double slewVdSum = 0.0;
+        double rateSum = 0.0;
+        int slewN = 0;
+        int dir = +1;
+        timer.reset();
+        prevSec = 0.0;
+
+        while (opModeIsActive() && timer.seconds() < 3.0) {
+            clearHubCaches();
+            DeviceEncoder.read();
+            int ticks = motorExtake.getCurrentPosition();
+            double now = timer.seconds();
+            double dt = Math.max(0.001, now - prevSec);
+            prevSec = now;
+
+            double turretDeg = DeviceEncoder.getPosition();
+            if (dir > 0 && turretDeg >= 85.0) dir = -1;
+            else if (dir < 0 && turretDeg <= -85.0) dir = +1;
+            if (Math.abs(turretDeg) > 125.0) {
+                motorTurret.setPower(0.0);
+                break;
+            }
+            motorTurret.setPower(dir * 0.45);
+
+            double turretRateRadS = Math.toRadians(Math.abs(DeviceEncoder.getVelocity()));
+            double u = ctrl.update(ticks, readVoltage(false), dt);
+            motorExtake.setPower(u);
+
+            if (turretRateRadS > 1.5 && now > 0.3) {
+                slewVdSum += ctrl.getEstimatedDisturbanceVolts();
+                rateSum += turretRateRadS;
+                slewN++;
+            }
+        }
+        motorTurret.setPower(0.0);
+        motorExtake.setPower(0.0);
+
+        if (slewN < 20) return TurretCouplingResult.disabled();
+        double meanRate = rateSum / slewN;
+        double deltaV = Math.max(0.0, (slewVdSum / slewN) - baselineVd);
+        double deltaDragPerRadS = Range.clip((deltaV / Math.max(1e-4, ccm.kA)) / meanRate, 0.0, 20.0);
+        return new TurretCouplingResult(true, deltaDragPerRadS, meanRate);
+    }
+
+    // =========================================================================
+    // Stage 4: Live Closed-Loop Verification & Empirical Chatter Guard
+    // =========================================================================
+    private VerifySummary runStage4LiveVerification(CalibrationResult res) {
+        waitUntilFlywheelStopped("Stage 4: Settling before live verification");
+        double vStart = readVoltage(true);
+
+        // Empirical chatter guard: quick hold probe at verifyTargetTicksPerSec; if hold PWM
+        // chatter is high on real hardware, relax r_u upward cleanly before final verification.
+        ExtakeController.Params p = res.params;
+        for (int iter = 0; iter < 3 && opModeIsActive(); iter++) {
+            ExtakeController probe = new ExtakeController(p);
+            StepVerifyMetric m = executeClosedLoopStep(
+                    probe, 0.0, verifyTargetTicksPerSec, 2.0,
+                    String.format(Locale.US, "Stage 4A: Hold chatter probe (%d/3)", iter + 1));
+            if (m.holdPowerStd <= 0.06 && m.holdStdTicksS <= 28.0) {
+                break;
+            }
+            p.lqrRu *= 1.8;
+            p.holdEnterTolRadS = Math.min(12.0, p.holdEnterTolRadS * 1.12);
+            p.holdExitTolRadS = Math.max(p.holdEnterTolRadS * 2.1, p.holdExitTolRadS);
+        }
+
+        // Full multi-step verification sequence
+        waitUntilFlywheelStopped("Stage 4B: Settling for benchmark suite");
+        ExtakeController ctrl = new ExtakeController(p);
+        List<StepVerifyMetric> metrics = new ArrayList<>();
+
+        double lowTgt = 1200.0;
+        double highTgt = Math.max(1800.0, Math.min(2200.0, verifyTargetTicksPerSec + 400.0));
+
+        metrics.add(executeClosedLoopStep(ctrl, 0.0, lowTgt, 2.2, "Verify 0 -> 1200"));
+        metrics.add(executeClosedLoopStep(ctrl, lowTgt, highTgt, 2.2,
+                String.format(Locale.US, "Verify 1200 -> %.0f", highTgt)));
+        metrics.add(executeClosedLoopStep(ctrl, highTgt, lowTgt, 2.2,
+                String.format(Locale.US, "Verify %.0f -> 1200 (Brake)", highTgt)));
+
+        // Gentle FLOAT coast-to-stop check (target = 0)
+        ctrl.setTargetVelocityTicksPerSec(0.0);
+        ElapsedTime stopTimer = new ElapsedTime();
+        double prevSec = 0.0;
+        double maxIdlePower = 0.0;
+        while (opModeIsActive() && stopTimer.seconds() < 0.4) {
+            clearHubCaches();
+            int ticks = motorExtake.getCurrentPosition();
+            double now = stopTimer.seconds();
+            double dt = Math.max(0.001, now - prevSec);
+            prevSec = now;
+            double u = ctrl.update(ticks, readVoltage(false), dt);
+            maxIdlePower = Math.max(maxIdlePower, Math.abs(u));
+            motorExtake.setPower(u);
+        }
+        motorExtake.setPower(0.0);
+
+        return CalibrationMath.summarizeVerify(metrics, maxIdlePower < 1e-6, vStart);
+    }
+
+    private StepVerifyMetric executeClosedLoopStep(
+            ExtakeController ctrl, double startTicksS, double targetTicksS, double durationSec, String label
+    ) {
+        ctrl.setTargetVelocityTicksPerSec(targetTicksS);
+        ElapsedTime timer = new ElapsedTime();
+        double prevSec = 0.0;
+        double vStart = readVoltage(true);
+        double lastTelem = -1.0;
+
+        boolean steppingUp = targetTicksS > startTicksS;
+        double riseThreshold = steppingUp
+                ? (startTicksS + 0.95 * (targetTicksS - startTicksS))
+                : (startTicksS - 0.95 * (startTicksS - targetTicksS));
+        double riseTime = Double.NaN;
+        double maxOvershoot = 0.0;
+
+        List<Double> holdErrors = new ArrayList<>(300);
+        List<Double> holdPowers = new ArrayList<>(300);
+
+        while (opModeIsActive() && timer.seconds() < durationSec) {
+            clearHubCaches();
+            int ticks = motorExtake.getCurrentPosition();
+            double now = timer.seconds();
+            double dt = (prevSec <= 0.0) ? 0.004 : Math.max(0.001, now - prevSec);
+            prevSec = now;
+
+            double vBus = readVoltage(false);
+            checkVoltageOrAbort(vBus);
+            double adcAge = Math.max(0.0, (System.nanoTime() - lastVoltageReadNs) * 1e-9);
+            double u = ctrl.update(ticks, vBus, adcAge, 0.0, 0.0, false, dt);
+            motorExtake.setPower(u);
+
+            double estTicksS = ctrl.getEstimatedVelocityTicksPerSec();
+            if (Double.isNaN(riseTime)) {
+                if ((steppingUp && estTicksS >= riseThreshold) || (!steppingUp && estTicksS <= riseThreshold)) {
+                    riseTime = now;
+                }
+            }
+            if (steppingUp) {
+                maxOvershoot = Math.max(maxOvershoot, estTicksS - targetTicksS);
+            } else {
+                maxOvershoot = Math.max(maxOvershoot, targetTicksS - estTicksS);
+            }
+
+            // Collect steady-state hold metrics in the final 0.8 s
+            if (now >= durationSec - 0.8) {
+                holdErrors.add(targetTicksS - estTicksS);
+                holdPowers.add(u);
+            }
+
+            if (now - lastTelem > 0.12) {
+                lastTelem = now;
+                telemetry.addData("Phase", label);
+                telemetry.addData("State", "vel=%.0f / %.0f | u=%.2f | mode=%s",
+                        estTicksS, targetTicksS, u, ctrl.getMode());
+                telemetry.update();
+            }
+        }
+
+        double pontryaginSec = steppingUp
+                ? ExtakeController.computePontryaginMinSpinUpSec(
+                        startTicksS * RAD_PER_TICK, targetTicksS * RAD_PER_TICK, vStart, ctrl.getParams())
+                : ExtakeController.computePontryaginMinStepDownSec(
+                        startTicksS * RAD_PER_TICK, targetTicksS * RAD_PER_TICK, vStart, ctrl.getParams());
+        double effPct = (Double.isFinite(riseTime) && riseTime > 1e-4 && Double.isFinite(pontryaginSec))
+                ? Math.min(100.0, 100.0 * (pontryaginSec / riseTime))
+                : 0.0;
+
+        double meanErr = CalibrationMath.mean(holdErrors);
+        double rmsErr = CalibrationMath.rms(holdErrors);
+        double stdErr = CalibrationMath.stdDev(holdErrors, meanErr);
+        double pStd = CalibrationMath.stdDev(holdPowers, CalibrationMath.mean(holdPowers));
+
+        return new StepVerifyMetric(label, startTicksS, targetTicksS,
+                Double.isNaN(riseTime) ? durationSec : riseTime,
+                pontryaginSec, effPct, maxOvershoot, meanErr, rmsErr, stdErr, pStd);
+    }
+
+    // =========================================================================
+    // Stage 5 (Optional): Interactive Ball-Shot Tuning via servoTransfer
+    // =========================================================================
+    private ShotTuneResult runStage5InteractiveShotTuning(ExtakeController.Params params) {
+        if (servoTransfer == null) {
+            return ShotTuneResult.disabled();
+        }
+
+        ExtakeController ctrl = new ExtakeController(params);
+        ctrl.setTargetVelocityTicksPerSec(verifyTargetTicksPerSec);
+        servoTransfer.setPosition(Configuration.INTAKE_TRANSFER_POSITION_CLOSED);
+
+        List<Double> drops = new ArrayList<>();
+        List<Double> recoveries = new ArrayList<>();
+        List<Double> overshoots = new ArrayList<>();
+
+        ElapsedTime timer = new ElapsedTime();
+        double prevSec = 0.0;
+        boolean prevA = false;
+        boolean prevB = false;
+        boolean transferOpen = false;
+        double transferCloseAt = -1.0;
+
+        boolean trackingShot = false;
+        double shotStartSec = 0.0;
+        double minVelDuringShot = verifyTargetTicksPerSec;
+        double maxVelAfterShot = verifyTargetTicksPerSec;
+        double recoverySec = Double.NaN;
+        double lastTelem = -1.0;
+
+        while (opModeIsActive()) {
+            clearHubCaches();
+            int ticks = motorExtake.getCurrentPosition();
+            double now = timer.seconds();
+            double dt = (prevSec <= 0.0) ? 0.004 : Math.max(0.001, now - prevSec);
+            prevSec = now;
+
+            if (gamepad1.b && !prevB) break;
+            if (gamepad1.a && !prevA && !transferOpen && ctrl.isAtTarget()) {
+                transferOpen = true;
+                transferCloseAt = now + 0.25;
+                servoTransfer.setPosition(Configuration.INTAKE_TRANSFER_POSITION_OPEN);
+                trackingShot = true;
+                shotStartSec = now;
+                minVelDuringShot = verifyTargetTicksPerSec;
+                maxVelAfterShot = verifyTargetTicksPerSec;
+                recoverySec = Double.NaN;
+            }
+            prevA = gamepad1.a;
+            prevB = gamepad1.b;
+
+            if (transferOpen && now >= transferCloseAt) {
+                transferOpen = false;
+                servoTransfer.setPosition(Configuration.INTAKE_TRANSFER_POSITION_CLOSED);
+            }
+
+            double vBus = readVoltage(false);
+            double adcAge = Math.max(0.0, (System.nanoTime() - lastVoltageReadNs) * 1e-9);
+            double u = ctrl.update(ticks, vBus, adcAge, 0.0, 0.0, transferOpen, dt);
+            motorExtake.setPower(u);
+
+            double vel = ctrl.getEstimatedVelocityTicksPerSec();
+            if (trackingShot) {
+                minVelDuringShot = Math.min(minVelDuringShot, vel);
+                double dropSoFar = verifyTargetTicksPerSec - minVelDuringShot;
+                if (dropSoFar > 35.0) {
+                    if (Double.isNaN(recoverySec) && vel >= verifyTargetTicksPerSec - 25.0) {
+                        recoverySec = now - shotStartSec;
+                    }
+                    if (!Double.isNaN(recoverySec)) {
+                        maxVelAfterShot = Math.max(maxVelAfterShot, vel);
+                    }
+                }
+                if (now - shotStartSec >= 0.80) {
+                    trackingShot = false;
+                    if (verifyTargetTicksPerSec - minVelDuringShot > 35.0) {
+                        drops.add(verifyTargetTicksPerSec - minVelDuringShot);
+                        recoveries.add(Double.isNaN(recoverySec) ? 0.80 : recoverySec);
+                        overshoots.add(Math.max(0.0, maxVelAfterShot - verifyTargetTicksPerSec));
+                    }
+                }
+            }
+
+            if (now - lastTelem > 0.10) {
+                lastTelem = now;
+                telemetry.addData("Phase", "Stage 5: Interactive Ball Shots [A=Fire, B=Done]");
+                telemetry.addData("Flywheel", "%.0f / %d ticks/s | rdy=%s | mode=%s",
+                        vel, verifyTargetTicksPerSec, ctrl.isAtTarget(), ctrl.getMode());
+                telemetry.addData("Logged Shots", "%d (lastDrop=%.0f ticks/s)",
+                        drops.size(), drops.isEmpty() ? 0.0 : drops.get(drops.size() - 1));
+                telemetry.update();
+            }
+        }
+
+        servoTransfer.setPosition(Configuration.INTAKE_TRANSFER_POSITION_CLOSED);
+        motorExtake.setPower(0.0);
+
+        if (drops.isEmpty()) return ShotTuneResult.disabled();
+        double meanDrop = CalibrationMath.mean(drops);
+        double meanRec = CalibrationMath.mean(recoveries);
+        double maxOs = CalibrationMath.max(overshoots);
+
+        // Synthesize conservative pre-shot voltage boost (~45% of impulse energy over 30 ms)
+        double pulseSec = 0.030;
+        double dropRadS = meanDrop * RAD_PER_TICK;
+        double boostVolts = Range.clip(0.45 * params.kAVoltsPerRadS2 * (dropRadS / pulseSec), 0.0, 4.5);
+        return new ShotTuneResult(true, drops.size(), meanDrop, meanRec, maxOs, boostVolts, pulseSec);
+    }
+
+    // =========================================================================
+    // Hardware Helpers & Telemetry Pages
+    // =========================================================================
+    private void waitUntilFlywheelStopped(String label) {
+        motorExtake.setPower(0.0);
+        ElapsedTime timer = new ElapsedTime();
+        clearHubCaches();
+        int prevTicks = motorExtake.getCurrentPosition();
+        int still = 0;
+        double lastTelem = -1.0;
+
+        while (opModeIsActive() && timer.seconds() < 6.0) {
+            clearHubCaches();
+            int ticks = motorExtake.getCurrentPosition();
+            if (ticks == prevTicks) {
+                still++;
+                if (still >= 18) break;
+            } else {
+                still = 0;
+                prevTicks = ticks;
+            }
+            if (timer.seconds() - lastTelem > 0.2) {
+                lastTelem = timer.seconds();
+                telemetry.addData("Phase", label);
+                telemetry.addData("Vel", "%.0f ticks/s", motorExtake.getVelocity());
+                telemetry.update();
+            }
+            sleep(8);
+        }
+    }
+
+    private void clearHubCaches() {
+        for (LynxModule module : lynxModules) {
+            module.clearBulkCache();
+        }
+    }
+
+    private double readVoltage(boolean forceLive) {
+        long nowNs = System.nanoTime();
+        if (voltageSensor != null && (forceLive || lastVoltageReadNs == 0L
+                || (nowNs - lastVoltageReadNs) >= VOLTAGE_CACHE_NS)) {
+            double v = voltageSensor.getVoltage();
+            if (Double.isFinite(v) && v > 4.0) {
+                cachedBusVoltage = v;
+                lastVoltageReadNs = nowNs;
+            }
+        }
+        return cachedBusVoltage;
+    }
+
+    private void checkVoltageOrAbort(double vBus) {
+        if (vBus < MIN_SAFE_VOLTAGE) {
+            throw new CalibrationAbortException(String.format(Locale.US,
+                    "Bus voltage dropped to %.2f V (< %.1f V safe floor)!", vBus, MIN_SAFE_VOLTAGE));
+        }
+    }
+
+    private void stopAllMotors() {
+        if (motorExtake != null) motorExtake.setPower(0.0);
+        if (motorTurret != null) motorTurret.setPower(0.0);
+        if (servoTransfer != null) {
+            servoTransfer.setPosition(Configuration.INTAKE_TRANSFER_POSITION_CLOSED);
+        }
+    }
+
+    private void displayResultsPage(
+            int page, CalibrationResult res, VerifySummary verify, ShotTuneResult shot
+    ) {
+        telemetry.addData("COMPLETE [A=Next Page, B=Exit]", "Page %d / 4 (Full snippet in Logcat)", page + 1);
+        if (page == 0) {
+            telemetry.addData("Coast c0/c1/c2", "%.3f / %.4f / %.6f (R2=%.3f)",
+                    res.coast.c0RadS2, res.coast.c1PerSec, res.coast.c2PerRad, res.coast.rSquared);
+            telemetry.addData("CCM kA / kE / Vb", "%.5f / %.5f / %.3f (R2=%.3f)",
+                    res.ccm.kA, res.ccm.kE, res.ccm.vBrush, res.ccm.rSquared);
+            telemetry.addData("Delay / R_a / R_b", "%.1f ms | %.2f Ohm | %.3f Ohm",
+                    res.ccm.tauEffSec * 1000.0, res.ccm.rEffOhms, res.ccm.rBattOhms);
+            telemetry.addData("Brake Vd / Ratio", "%.2f V | %.2fx (slip=%s)",
+                    res.brake.reverseDiodeDropVolts, res.brake.brakeKaRatio, res.brake.beltSlipWarning);
+        } else if (page == 1) {
+            telemetry.addData("DCM Model", "gamma=%.4f Vd=%.2fV fast=%s",
+                    res.dcmNoise.dcmGamma, res.dcmNoise.diodeDropVolts, res.dcmNoise.fastDecay);
+            telemetry.addData("DCM vs Linear RMS", "%.3f V vs %.3f V",
+                    res.dcmNoise.modelRmsVolts, res.dcmNoise.linearRmsVolts);
+            telemetry.addData("Noise Jitter/Hall", "%.2f ms | %.3f rad",
+                    res.dcmNoise.bulkJitterSec * 1000.0, res.dcmNoise.hallNoiseRad);
+            telemetry.addData("Spectrum 1x/7x/Pk", "%.3f / %.3f / %.3f rad @ %.1f Hz",
+                    res.dcmNoise.maxGoertzel1xRad, res.dcmNoise.maxGoertzel7xRad,
+                    res.dcmNoise.peakResonanceRad, res.dcmNoise.peakResonanceHz);
+        } else if (page == 2) {
+            telemetry.addData("EKF Qv/Qd/Qimp", "%.1f / %.1f / %.0f",
+                    res.params.qVelQuietRadS2PerS, res.params.qDistQuietRadS4PerS, res.params.qVelImpactRadS2PerS);
+            telemetry.addData("LQR qE/rU/pLand", "%.2f / %.1f / %.2f",
+                    res.params.lqrQe, res.params.lqrRu, res.params.landingPole);
+            telemetry.addData("Guards H/B (rad/s)", "H=%.1f/%.1f | B=%.1f/%.1f",
+                    res.params.holdEnterTolRadS, res.params.holdExitTolRadS,
+                    res.params.brakeEngageTolRadS, res.params.brakeReleaseTolRadS);
+            telemetry.addData("Turret / ShotFF", "dDrag=%.3f | boost=%.2f V",
+                    res.params.turretDeltaDragPerRadS, res.params.shotFeedBoostVolts);
+        } else {
+            for (StepVerifyMetric m : verify.steps) {
+                telemetry.addData(m.label, "t=%.0fms (%.0f%% T*) os=%.0f rms=%.1f",
+                        m.riseTimeSec * 1000.0, m.speedEfficiencyPct, m.overshootTicksS, m.holdRmsTicksS);
+            }
+            if (shot.enabled) {
+                telemetry.addData("Shots (" + shot.shotCount + ")",
+                        "drop=%.0f t/s rec=%.0f ms os=%.0f",
+                        shot.meanDropTicksS, shot.meanRecoverySec * 1000.0, shot.maxPostShotOvershootTicksS);
+            }
+        }
+        telemetry.update();
+    }
+
+    // =========================================================================
+    // Pure-Java Immutable Data Models & CalibrationMath (100% Unit-Testable)
+    // =========================================================================
+
+    public static final class CalibrationAbortException extends RuntimeException {
+        public CalibrationAbortException(String message) {
+            super(message);
+        }
+    }
+
+    public static final class TimeSample {
+        public final double tSec;
+        public final double busVoltage;
+        public final double powerCmd;
+        public final int encoderTicks;
+        public final double hwVelTicksPerSec;
+        public final double motorCurrentAmps;
+        public final double turretVelRadS;
+
+        public TimeSample(double tSec, double busVoltage, double powerCmd, int encoderTicks,
+                          double hwVelTicksPerSec, double motorCurrentAmps, double turretVelRadS) {
+            this.tSec = tSec;
+            this.busVoltage = busVoltage;
+            this.powerCmd = powerCmd;
+            this.encoderTicks = encoderTicks;
+            this.hwVelTicksPerSec = hwVelTicksPerSec;
+            this.motorCurrentAmps = motorCurrentAmps;
+            this.turretVelRadS = turretVelRadS;
+        }
+    }
+
+    public static final class Stage0Result {
+        public final boolean polarityOk;
+        public final double restVocVolts;
+        public final double meanDtSec;
+        public final double pulseDeltaTicks;
+
+        public Stage0Result(boolean polarityOk, double restVocVolts, double meanDtSec, double pulseDeltaTicks) {
+            this.polarityOk = polarityOk;
+            this.restVocVolts = restVocVolts;
+            this.meanDtSec = meanDtSec;
+            this.pulseDeltaTicks = pulseDeltaTicks;
+        }
+    }
+
+    public static final class CoastFitResult {
+        public final double c0RadS2;
+        public final double c1PerSec;
+        public final double c2PerRad;
+        public final double rSquared;
+        public final int windowCount;
+        public final double peakOmegaRadS;
+
+        public CoastFitResult(double c0RadS2, double c1PerSec, double c2PerRad,
+                              double rSquared, int windowCount, double peakOmegaRadS) {
+            this.c0RadS2 = c0RadS2;
+            this.c1PerSec = c1PerSec;
+            this.c2PerRad = c2PerRad;
+            this.rSquared = rSquared;
+            this.windowCount = windowCount;
+            this.peakOmegaRadS = peakOmegaRadS;
+        }
+    }
+
+    public static final class CcmFitResult {
+        public final double kA;
+        public final double kE;
+        public final double vBrush;
+        public final double tauEffSec;
+        public final double rEffOhms;
+        public final double rBattOhms;
+        public final double peakSagVolts;
+        public final double rSquared;
+        public final double meanDtSec;
+        public final int windowCount;
+
+        public CcmFitResult(double kA, double kE, double vBrush, double tauEffSec,
+                            double rEffOhms, double rBattOhms, double peakSagVolts,
+                            double rSquared, double meanDtSec, int windowCount) {
+            this.kA = kA;
+            this.kE = kE;
+            this.vBrush = vBrush;
+            this.tauEffSec = tauEffSec;
+            this.rEffOhms = rEffOhms;
+            this.rBattOhms = rBattOhms;
+            this.peakSagVolts = peakSagVolts;
+            this.rSquared = rSquared;
+            this.meanDtSec = meanDtSec;
+            this.windowCount = windowCount;
+        }
+    }
+
+    public static final class BrakeFitResult {
+        public final boolean tested;
+        public final double reverseDiodeDropVolts;
+        public final double brakeKaRatio;
+        public final double peakBrakeCurrentAmps;
+        public final boolean beltSlipWarning;
+
+        public BrakeFitResult(boolean tested, double reverseDiodeDropVolts, double brakeKaRatio,
+                              double peakBrakeCurrentAmps, boolean beltSlipWarning) {
+            this.tested = tested;
+            this.reverseDiodeDropVolts = reverseDiodeDropVolts;
+            this.brakeKaRatio = brakeKaRatio;
+            this.peakBrakeCurrentAmps = peakBrakeCurrentAmps;
+            this.beltSlipWarning = beltSlipWarning;
+        }
+
+        public static BrakeFitResult untested() {
+            return new BrakeFitResult(false, 0.90, 1.0, 0.0, false);
+        }
+    }
+
+    public static final class PlateauSample {
+        public final double duty;
+        public final double meanBusVoltage;
+        public final double meanOmegaRadS;
+        public final double meanAccelRadS2;
+        public final double meanCurrentAmps;
+        public final double posResidualVarRad2;
+        public final double goertzel1xRad;
+        public final double goertzel7xRad;
+        public final double peakFreqHz;
+        public final double peakAmpRad;
+
+        public PlateauSample(double duty, double meanBusVoltage, double meanOmegaRadS,
+                             double meanAccelRadS2, double meanCurrentAmps, double posResidualVarRad2,
+                             double goertzel1xRad, double goertzel7xRad,
+                             double peakFreqHz, double peakAmpRad) {
+            this.duty = duty;
+            this.meanBusVoltage = meanBusVoltage;
+            this.meanOmegaRadS = meanOmegaRadS;
+            this.meanAccelRadS2 = meanAccelRadS2;
+            this.meanCurrentAmps = meanCurrentAmps;
+            this.posResidualVarRad2 = posResidualVarRad2;
+            this.goertzel1xRad = goertzel1xRad;
+            this.goertzel7xRad = goertzel7xRad;
+            this.peakFreqHz = peakFreqHz;
+            this.peakAmpRad = peakAmpRad;
+        }
+    }
+
+    public static final class DcmNoiseResult {
+        public final double dcmGamma;
+        public final double diodeDropVolts;
+        public final boolean fastDecay;
+        public final double modelRmsVolts;
+        public final double linearRmsVolts;
+        public final double bulkJitterSec;
+        public final double hallNoiseRad;
+        public final double maxGoertzel1xRad;
+        public final double maxGoertzel7xRad;
+        public final double peakResonanceHz;
+        public final double peakResonanceRad;
+        public final List<PlateauSample> plateaus;
+
+        public DcmNoiseResult(double dcmGamma, double diodeDropVolts, boolean fastDecay,
+                              double modelRmsVolts, double linearRmsVolts,
+                              double bulkJitterSec, double hallNoiseRad,
+                              double maxGoertzel1xRad, double maxGoertzel7xRad,
+                              double peakResonanceHz, double peakResonanceRad,
+                              List<PlateauSample> plateaus) {
+            this.dcmGamma = dcmGamma;
+            this.diodeDropVolts = diodeDropVolts;
+            this.fastDecay = fastDecay;
+            this.modelRmsVolts = modelRmsVolts;
+            this.linearRmsVolts = linearRmsVolts;
+            this.bulkJitterSec = bulkJitterSec;
+            this.hallNoiseRad = hallNoiseRad;
+            this.maxGoertzel1xRad = maxGoertzel1xRad;
+            this.maxGoertzel7xRad = maxGoertzel7xRad;
+            this.peakResonanceHz = peakResonanceHz;
+            this.peakResonanceRad = peakResonanceRad;
+            this.plateaus = plateaus;
+        }
+    }
+
+    public static final class TurretCouplingResult {
+        public final boolean enabled;
+        public final double deltaDragPerRadS;
+        public final double meanTurretRateRadS;
+
+        public TurretCouplingResult(boolean enabled, double deltaDragPerRadS, double meanTurretRateRadS) {
+            this.enabled = enabled;
+            this.deltaDragPerRadS = deltaDragPerRadS;
+            this.meanTurretRateRadS = meanTurretRateRadS;
+        }
+
+        public static TurretCouplingResult disabled() {
+            return new TurretCouplingResult(false, 0.0, 0.0);
+        }
+    }
+
+    public static final class StepVerifyMetric {
+        public final String label;
+        public final double startTicksS;
+        public final double targetTicksS;
+        public final double riseTimeSec;
+        public final double pontryaginMinSec;
+        public final double speedEfficiencyPct;
+        public final double overshootTicksS;
+        public final double holdMeanErrTicksS;
+        public final double holdRmsTicksS;
+        public final double holdStdTicksS;
+        public final double holdPowerStd;
+
+        public StepVerifyMetric(String label, double startTicksS, double targetTicksS,
+                                double riseTimeSec, double pontryaginMinSec, double speedEfficiencyPct,
+                                double overshootTicksS, double holdMeanErrTicksS,
+                                double holdRmsTicksS, double holdStdTicksS, double holdPowerStd) {
+            this.label = label;
+            this.startTicksS = startTicksS;
+            this.targetTicksS = targetTicksS;
+            this.riseTimeSec = riseTimeSec;
+            this.pontryaginMinSec = pontryaginMinSec;
+            this.speedEfficiencyPct = speedEfficiencyPct;
+            this.overshootTicksS = overshootTicksS;
+            this.holdMeanErrTicksS = holdMeanErrTicksS;
+            this.holdRmsTicksS = holdRmsTicksS;
+            this.holdStdTicksS = holdStdTicksS;
+            this.holdPowerStd = holdPowerStd;
+        }
+    }
+
+    public static final class VerifySummary {
+        public final List<StepVerifyMetric> steps;
+        public final boolean idleCoastZeroPowerOk;
+        public final double verifyBusVoltage;
+
+        public VerifySummary(List<StepVerifyMetric> steps, boolean idleCoastZeroPowerOk, double verifyBusVoltage) {
+            this.steps = steps;
+            this.idleCoastZeroPowerOk = idleCoastZeroPowerOk;
+            this.verifyBusVoltage = verifyBusVoltage;
+        }
+    }
+
+    public static final class ShotTuneResult {
+        public final boolean enabled;
+        public final int shotCount;
+        public final double meanDropTicksS;
+        public final double meanRecoverySec;
+        public final double maxPostShotOvershootTicksS;
+        public final double shotFeedBoostVolts;
+        public final double shotFeedPulseSec;
+
+        public ShotTuneResult(boolean enabled, int shotCount, double meanDropTicksS,
+                              double meanRecoverySec, double maxPostShotOvershootTicksS,
+                              double shotFeedBoostVolts, double shotFeedPulseSec) {
+            this.enabled = enabled;
+            this.shotCount = shotCount;
+            this.meanDropTicksS = meanDropTicksS;
+            this.meanRecoverySec = meanRecoverySec;
+            this.maxPostShotOvershootTicksS = maxPostShotOvershootTicksS;
+            this.shotFeedBoostVolts = shotFeedBoostVolts;
+            this.shotFeedPulseSec = shotFeedPulseSec;
+        }
+
+        public static ShotTuneResult disabled() {
+            return new ShotTuneResult(false, 0, 0.0, 0.0, 0.0, 0.0, 0.030);
+        }
+    }
+
+    public static final class CalibrationResult {
+        public final Stage0Result stage0;
+        public final CoastFitResult coast;
+        public final CcmFitResult ccm;
+        public final BrakeFitResult brake;
+        public final DcmNoiseResult dcmNoise;
+        public final TurretCouplingResult turretCoupling;
+        public final ExtakeController.Params params;
+
+        public CalibrationResult(Stage0Result stage0, CoastFitResult coast, CcmFitResult ccm,
+                                 BrakeFitResult brake, DcmNoiseResult dcmNoise,
+                                 TurretCouplingResult turretCoupling, ExtakeController.Params params) {
+            this.stage0 = stage0;
+            this.coast = coast;
+            this.ccm = ccm;
+            this.brake = brake;
+            this.dcmNoise = dcmNoise;
+            this.turretCoupling = turretCoupling;
+            this.params = params;
+        }
+    }
+
+    /**
+     * Pure-Java numerical identification, physics model selection, and optimal controller synthesis
+     * algorithms (zero Android/SDK dependencies so every stage is covered by JVM unit tests).
+     */
+    public static final class CalibrationMath {
+
+        private static final double TWO_PI = 2.0 * Math.PI;
+        private static final double NOMINAL_ARMATURE_OHM = 1.304;
+
+        private CalibrationMath() {}
+
+        /**
+         * Stage 1: Integral-form Huber-IRLS regression with non-negativity projection on pure
+         * FLOAT coast-down traces ({@code u = 0, I == 0}):
+         * {@code -(omega_b - omega_a) = c0 * dt + c1 * dTheta + c2 * int(omega^2 dt)}.
+         */
+        public static CoastFitResult fitCoastDown(List<List<TimeSample>> coastTraces, double ticksPerRev) {
+            double radPerTick = TWO_PI / Math.max(1.0, ticksPerRev);
+            List<double[]> rowsX = new ArrayList<>();
+            List<Double> rowsY = new ArrayList<>();
+            double peakOmega = 0.0;
+
+            for (List<TimeSample> trace : coastTraces) {
+                if (trace == null || trace.size() < 25) continue;
+                int n = trace.size();
+                double[] t = new double[n];
+                double[] theta = new double[n];
+                extractUnwrappedTimePos(trace, radPerTick, t, theta);
+                // Smooth passive coast-down lasts several seconds; wider zero-lag SG window
+                // (120 ms) + 0.50 s integral macro-windows boost 28-CPR SNR by >20x.
+                double[] omega = estimateZeroLagVelocity(t, theta, 0.12);
+
+                double dtEst = Math.max(0.002, (t[n - 1] - t[0]) / Math.max(1, n - 1));
+                int margin = Math.max(6, (int) Math.round(0.13 / dtEst));
+                int winSamples = Math.max(16, (int) Math.round(0.50 / dtEst));
+                int step = Math.max(4, winSamples / 6);
+
+                for (int a = margin; a + winSamples < n - margin; a += step) {
+                    int b = a + winSamples;
+                    // Stay strictly above stiction stop zone and purely coasting
+                    if (omega[a] < 35.0 || omega[b] < 25.0) continue;
+                    if (Math.abs(trace.get(a).powerCmd) > 1e-4 || Math.abs(trace.get(b).powerCmd) > 1e-4) continue;
+
+                    peakOmega = Math.max(peakOmega, omega[a]);
+                    double dtWin = t[b] - t[a];
+                    double dTheta = theta[b] - theta[a];
+                    double intW2 = integrateSquared(t, omega, a, b);
+                    double y = omega[a] - omega[b]; // positive deceleration drop
+
+                    if (dtWin > 0.03 && y > 0.0) {
+                        rowsX.add(new double[]{dtWin, dTheta, intW2});
+                        rowsY.add(y);
+                    }
+                }
+            }
+
+            if (rowsX.size() < 5) {
+                return new CoastFitResult(6.5, 0.085, 0.00018, 0.0, rowsX.size(), peakOmega);
+            }
+
+            double[] beta = solveNonNegativeHuberIrls(rowsX, rowsY, 3);
+            double r2 = computeRSquared(rowsX, rowsY, beta);
+            return new CoastFitResult(beta[0], beta[1], beta[2], r2, rowsX.size(), peakOmega);
+        }
+
+        /**
+         * Stage 2A: Sweeps transport delay {@code tau_eff in [0, 18] ms} and runs Huber-IRLS
+         * integral-form regression predicting mechanical impulse {@code y = dOmega + c_drag}
+         * from pure-CCM {@code u = 1.0} steps using Stage 1's known {@code (c0, c1, c2)}.
+         *
+         * <p>Putting mechanical impulse on the LHS avoids collinearity between {@code int(V dt)}
+         * and {@code dt} at near-constant bus voltage, giving a condition number ~3 for
+         * {@code (1/kA, kE/kA)}. When {@code currentSamples} are available, regressing
+         * {@code V_bus - kE*omega = vBrush + R_eff * I} across the 1A..9A current sweep separates
+         * {@code vBrush} and {@code R_eff} cleanly, followed by one refinement pass.
+         */
+        public static CcmFitResult fitCcmSteps(
+                CoastFitResult coast,
+                List<List<TimeSample>> stepTraces,
+                List<TimeSample> currentSamples,
+                double restVoc,
+                double ticksPerRev
+        ) {
+            double radPerTick = TWO_PI / Math.max(1.0, ticksPerRev);
+            double dtSum = 0.0;
+            int dtCount = 0;
+            double minBusV = restVoc;
+
+            List<double[]> allT = new ArrayList<>();
+            List<double[]> allTheta = new ArrayList<>();
+            List<double[]> allOmega = new ArrayList<>();
+            List<double[]> allCmdV = new ArrayList<>();
+
+            for (List<TimeSample> trace : stepTraces) {
+                if (trace == null || trace.size() < 30) continue;
+                int n = trace.size();
+                double[] t = new double[n];
+                double[] theta = new double[n];
+                double[] cmdV = new double[n];
+                extractUnwrappedTimePos(trace, radPerTick, t, theta);
+                for (int i = 0; i < n; i++) {
+                    TimeSample s = trace.get(i);
+                    cmdV[i] = s.powerCmd * s.busVoltage;
+                    minBusV = Math.min(minBusV, s.busVoltage);
+                    if (i > 0) {
+                        double dt = t[i] - t[i - 1];
+                        if (dt > 0.0005 && dt < 0.05) {
+                            dtSum += dt;
+                            dtCount++;
+                        }
+                    }
+                }
+                allT.add(t);
+                allTheta.add(theta);
+                allOmega.add(estimateZeroLagVelocity(t, theta, 0.045));
+                allCmdV.add(cmdV);
+            }
+
+            double meanDt = (dtCount > 10) ? (dtSum / dtCount) : 0.005;
+
+            // Two-pass fit: pass 0 uses nominal vBrush = 0.55 V -> identifies (kA, kE, tau),
+            // separates (vBrush, R_eff) from currentSamples, then pass 1 refines (kA, kE, tau).
+            double vBrush = 0.55;
+            double rEff = NOMINAL_ARMATURE_OHM;
+            double rBatt = 0.14;
+
+            double bestTau = 0.006;
+            double bestKA = 0.0165;
+            double bestKE = 0.01858;
+            double bestR2 = 0.0;
+            int bestWinCount = 0;
+
+            for (int pass = 0; pass < 2; pass++) {
+                double bestRms = Double.POSITIVE_INFINITY;
+
+                // Sweep candidate transport delays at 1 ms resolution across [0, 18] ms
+                for (int tauMs = 0; tauMs <= 18; tauMs++) {
+                    double tau = tauMs * 0.001;
+                    double[] fit = fitCcmAtDelay(coast, allT, allTheta, allOmega, allCmdV, meanDt, tau, vBrush);
+                    if (fit == null) continue;
+                    if (fit[3] < bestRms) {
+                        bestRms = fit[3];
+                        bestTau = tau;
+                        bestKA = fit[0];
+                        bestKE = fit[1];
+                        bestR2 = fit[2];
+                        bestWinCount = (int) fit[4];
+                    }
+                }
+
+                // Refine tau_eff at 0.25 ms resolution around bestTau
+                double coarseTau = bestTau;
+                for (int ds = -3; ds <= 3; ds++) {
+                    double tau = Math.max(0.0, coarseTau + ds * 0.00025);
+                    double[] fit = fitCcmAtDelay(coast, allT, allTheta, allOmega, allCmdV, meanDt, tau, vBrush);
+                    if (fit == null) continue;
+                    if (fit[3] < bestRms) {
+                        bestRms = fit[3];
+                        bestTau = tau;
+                        bestKA = fit[0];
+                        bestKE = fit[1];
+                        bestR2 = fit[2];
+                        bestWinCount = (int) fit[4];
+                    }
+                }
+
+                // On pass 0, separate vBrush & R_eff from current sweep V_bus - kE*w = vBrush + R_eff*I
+                if (pass == 0 && currentSamples != null && currentSamples.size() >= 8) {
+                    int nc = currentSamples.size();
+                    double[] tc = new double[nc];
+                    double[] thc = new double[nc];
+                    extractUnwrappedTimePos(currentSamples, radPerTick, tc, thc);
+                    double[] wc = estimateZeroLagVelocity(tc, thc, 0.045);
+
+                    List<double[]> viX = new ArrayList<>();
+                    List<Double> viY = new ArrayList<>();
+                    List<Double> rBattList = new ArrayList<>();
+
+                    for (int i = 2; i < nc - 2; i++) {
+                        TimeSample s = currentSamples.get(i);
+                        minBusV = Math.min(minBusV, s.busVoltage);
+                        if (!Double.isFinite(s.motorCurrentAmps) || s.motorCurrentAmps < 0.8) continue;
+                        if (s.powerCmd < 0.9 || wc[i] < 15.0) continue;
+                        double iMotor = s.motorCurrentAmps;
+                        double vDrop = s.busVoltage - bestKE * wc[i];
+                        if (vDrop > 0.5) {
+                            viX.add(new double[]{1.0, iMotor});
+                            viY.add(vDrop);
+                        }
+                        double sag = restVoc - s.busVoltage;
+                        if (sag > 0.12 && iMotor > 1.5) {
+                            rBattList.add(sag / (Math.abs(s.powerCmd) * iMotor));
+                        }
+                    }
+
+                    if (viX.size() >= 5) {
+                        double[] viBeta = solveHuberIrls(viX, viY, 2);
+                        if (viBeta[1] >= 0.70 && viBeta[1] <= 2.60) {
+                            rEff = viBeta[1];
+                            vBrush = clamp(viBeta[0], 0.0, 2.0);
+                        }
+                    }
+                    if (rBattList.size() >= 3) {
+                        rBatt = clamp(median(rBattList), 0.03, 0.45);
+                    }
+                } else {
+                    break;
+                }
+            }
+
+            double peakSag = Math.max(0.0, restVoc - minBusV);
+            return new CcmFitResult(
+                    clamp(bestKA, 0.001, 0.5),
+                    clamp(bestKE, 0.008, 0.045),
+                    clamp(vBrush, 0.0, 2.0),
+                    clamp(bestTau, 0.001, 0.020),
+                    rEff, rBatt, peakSag, bestR2, meanDt, bestWinCount);
+        }
+
+        /** Returns {@code [kA, kE, rSquared, rmsResidual, windowCount]} for a candidate delay {@code tau}. */
+        private static double[] fitCcmAtDelay(
+                CoastFitResult coast,
+                List<double[]> allT,
+                List<double[]> allTheta,
+                List<double[]> allOmega,
+                List<double[]> allCmdV,
+                double meanDt,
+                double tau,
+                double vBrush
+        ) {
+            List<double[]> rowsX = new ArrayList<>();
+            List<Double> rowsY = new ArrayList<>();
+
+            for (int tr = 0; tr < allT.size(); tr++) {
+                double[] t = allT.get(tr);
+                double[] theta = allTheta.get(tr);
+                double[] omega = allOmega.get(tr);
+                double[] cmdV = allCmdV.get(tr);
+                int n = t.length;
+
+                int onset = -1;
+                for (int i = 0; i < n; i++) {
+                    if (cmdV[i] > 4.0) {
+                        onset = i;
+                        break;
+                    }
+                }
+                if (onset < 0) continue;
+
+                int winSamples = Math.max(8, (int) Math.round(0.15 / meanDt));
+                int stride = Math.max(2, winSamples / 5);
+                int marginEnd = Math.max(5, (int) Math.round(0.05 / meanDt));
+
+                // Start slightly before onset so the step-entry window cleanly identifies tau_eff
+                int startIdx = Math.max(0, onset - Math.max(1, (int) Math.round(0.01 / meanDt)));
+                for (int a = startIdx; a + winSamples < n - marginEnd; a += stride) {
+                    int b = a + winSamples;
+                    if (omega[b] < 25.0) continue;
+
+                    double activeDt = computeActiveDuration(t, cmdV, a, b, tau);
+                    if (activeDt < 0.04) continue;
+
+                    double intV = integrateShifted(t, cmdV, a, b, tau);
+                    double intVNet = intV - vBrush * activeDt;
+                    double dTheta = theta[b] - theta[a];
+                    double dOmega = omega[b] - omega[a];
+                    double intW2 = integrateSquared(t, omega, a, b);
+
+                    // LHS = total mechanical impulse (rad/s); RHS = (1/kA)*intVNet + (-kE/kA)*dTheta
+                    double y = dOmega + coast.c0RadS2 * activeDt
+                            + coast.c1PerSec * dTheta + coast.c2PerRad * intW2;
+                    rowsX.add(new double[]{intVNet, -dTheta});
+                    rowsY.add(y);
+                }
+            }
+
+            if (rowsX.size() < 6) return null;
+            double[] beta = solveHuberIrls(rowsX, rowsY, 2);
+            if (beta[0] <= 1.0 || beta[1] <= 0.1) return null;
+
+            double kA = 1.0 / beta[0];
+            double kE = beta[1] / beta[0];
+            if (kA < 0.001 || kA > 0.5 || kE < 0.006 || kE > 0.055) return null;
+
+            double r2 = computeRSquared(rowsX, rowsY, beta);
+            double rms = computeRmsResidual(rowsX, rowsY, beta);
+            return new double[]{kA, kE, r2, rms, rowsX.size()};
+        }
+
+        /**
+         * Stage 2B: Characterizes reverse plugging ({@code u < 0}) diode drop
+         * {@code V_D_rev} and verifies braking inertia consistency (belt-slip check).
+         */
+        public static BrakeFitResult fitActiveBraking(
+                CoastFitResult coast, CcmFitResult ccm, List<List<TimeSample>> brakeTraces, double ticksPerRev
+        ) {
+            double radPerTick = TWO_PI / Math.max(1.0, ticksPerRev);
+            List<Double> vdRevSamples = new ArrayList<>();
+            List<Double> kaRatioSamples = new ArrayList<>();
+            double peakBrakeAmps = 0.0;
+
+            for (List<TimeSample> trace : brakeTraces) {
+                if (trace == null || trace.size() < 16) continue;
+                int n = trace.size();
+                double[] t = new double[n];
+                double[] theta = new double[n];
+                extractUnwrappedTimePos(trace, radPerTick, t, theta);
+                double[] omega = estimateZeroLagVelocity(t, theta, 0.024);
+
+                double dtEst = Math.max(0.002, (t[n - 1] - t[0]) / Math.max(1, n - 1));
+                int win = Math.max(4, (int) Math.round(0.055 / dtEst));
+                int margin = Math.max(3, (int) Math.round(0.025 / dtEst));
+
+                for (int a = margin; a + win < n - margin; a += Math.max(2, win / 3)) {
+                    int b = a + win;
+                    double uA = trace.get(a).powerCmd;
+                    double uB = trace.get(b).powerCmd;
+                    if (uA >= -0.01 || uB >= -0.01) continue;
+                    if (omega[b] < 40.0) continue;
+
+                    double dtWin = t[b] - t[a];
+                    double dTheta = theta[b] - theta[a];
+                    double dOmega = omega[b] - omega[a];
+                    double intW2 = integrateSquared(t, omega, a, b);
+
+                    double uMean = 0.0;
+                    double vBusMean = 0.0;
+                    for (int k = a; k <= b; k++) {
+                        uMean += trace.get(k).powerCmd;
+                        vBusMean += trace.get(k).busVoltage;
+                    }
+                    uMean /= (b - a + 1);
+                    vBusMean /= (b - a + 1);
+
+                    // Implied effective voltage from measured deceleration
+                    double impliedVeff = (ccm.kA * (dOmega + coast.c0RadS2 * dtWin
+                            + coast.c1PerSec * dTheta + coast.c2PerRad * intW2)
+                            + ccm.kE * dTheta + ccm.vBrush * dtWin) / dtWin;
+
+                    double denom = 1.0 + uMean;
+                    if (denom > 0.15) {
+                        double vdRev = (impliedVeff - uMean * vBusMean) / denom;
+                        vdRevSamples.add(clamp(vdRev, 0.0, 3.5));
+                    }
+
+                    double wMid = 0.5 * (omega[a] + omega[b]);
+                    double eMid = ccm.kE * wMid + ccm.vBrush;
+                    peakBrakeAmps = Math.max(peakBrakeAmps, Math.abs((impliedVeff - eMid) / Math.max(0.2, ccm.rEffOhms)));
+
+                    // Predicted deceleration assuming nominal Vd_rev = 0.9 V
+                    double predVeff = uMean * vBusMean + (1.0 + uMean) * 0.90;
+                    double predDrop = (eMid - predVeff + ccm.kA * (coast.c0RadS2 + coast.c1PerSec * wMid
+                            + coast.c2PerRad * wMid * wMid)) * dtWin / ccm.kA;
+                    double measDrop = -dOmega;
+                    if (predDrop > 5.0 && measDrop > 2.0) {
+                        kaRatioSamples.add(predDrop / measDrop);
+                    }
+                }
+            }
+
+            if (vdRevSamples.isEmpty()) {
+                return BrakeFitResult.untested();
+            }
+            double vdRev = clamp(median(vdRevSamples), 0.0, 3.0);
+            double kaRatio = kaRatioSamples.isEmpty() ? 1.0 : median(kaRatioSamples);
+            boolean slipWarn = (kaRatio < 0.72 || kaRatio > 1.38);
+            return new BrakeFitResult(true, vdRev, kaRatio, peakBrakeAmps, slipWarn);
+        }
+
+        /**
+         * Stage 3A: Identifies VNH5050 CCM/DCM parameters {@code (gamma, V_D)} (comparing slow-decay,
+         * fast-decay, and pure linear CCM), separates {@code (sigma_t_bulk, sigma_Hall)} from
+         * steady-state detrended position variance vs. {@code omega^2}, and scans Goertzel harmonics.
+         */
+        public static DcmNoiseResult fitDcmAndNoise(
+                CoastFitResult coast, CcmFitResult ccm, List<List<TimeSample>> plateauTraces, double ticksPerRev
+        ) {
+            double radPerTick = TWO_PI / Math.max(1.0, ticksPerRev);
+            double quantVar = (radPerTick * radPerTick) / 12.0;
+
+            ExtakeController.Params baseParams = new ExtakeController.Params();
+            baseParams.ticksPerRev = ticksPerRev;
+            baseParams.coastC0RadS2 = coast.c0RadS2;
+            baseParams.coastC1PerSec = coast.c1PerSec;
+            baseParams.coastC2PerRad = coast.c2PerRad;
+            baseParams.kAVoltsPerRadS2 = ccm.kA;
+            baseParams.kEVoltsPerRadS = ccm.kE;
+            baseParams.vBrushVolts = ccm.vBrush;
+
+            List<PlateauSample> plateaus = new ArrayList<>();
+            double max1x = 0.0;
+            double max7x = 0.0;
+            double peakResHz = 0.0;
+            double peakResRad = 0.0;
+
+            for (List<TimeSample> trace : plateauTraces) {
+                if (trace == null || trace.size() < 40) continue;
+                int n = trace.size();
+                double[] t = new double[n];
+                double[] theta = new double[n];
+                extractUnwrappedTimePos(trace, radPerTick, t, theta);
+
+                // Analyze settled second half of the plateau
+                double tEnd = t[n - 1];
+                int start = n / 2;
+                for (int i = 0; i < n; i++) {
+                    if (t[i] >= tEnd - 0.80) {
+                        start = i;
+                        break;
+                    }
+                }
+                int m = n - start;
+                if (m < 25) continue;
+
+                double duty = trace.get(n - 1).powerCmd;
+                double vSum = 0.0;
+                double curAmps = trace.get(n - 1).motorCurrentAmps;
+                for (int i = start; i < n; i++) {
+                    vSum += trace.get(i).busVoltage;
+                }
+                double meanV = vSum / m;
+
+                // Quadratic detrend theta(t) = a0 + a1*dt + a2*dt^2 on the settled window so tiny
+                // battery-droop or asymptotic settling curvature never inflates sensor noise variance.
+                double t0 = t[start];
+                double s0 = m, s1 = 0.0, s2 = 0.0, s3 = 0.0, s4 = 0.0;
+                double y0 = 0.0, y1 = 0.0, y2 = 0.0;
+                for (int i = start; i < n; i++) {
+                    double dt = t[i] - t0;
+                    double dt2 = dt * dt;
+                    double y = theta[i] - theta[start];
+                    s1 += dt;
+                    s2 += dt2;
+                    s3 += dt2 * dt;
+                    s4 += dt2 * dt2;
+                    y0 += y;
+                    y1 += y * dt;
+                    y2 += y * dt2;
+                }
+                double[] poly = solveLinearSystem(
+                        new double[][]{{s0, s1, s2}, {s1, s2, s3}, {s2, s3, s4}},
+                        new double[]{y0, y1, y2});
+                if (poly == null) continue;
+                double tMid = 0.5 * (t[n - 1] - t0);
+                double meanOmega = poly[1] + 2.0 * poly[2] * tMid;
+                double meanAccel = 2.0 * poly[2];
+                if (meanOmega < 15.0) continue;
+
+                double[] resid = new double[m];
+                double rSqSum = 0.0;
+                for (int i = 0; i < m; i++) {
+                    double dt = t[start + i] - t0;
+                    double fitY = poly[0] + poly[1] * dt + poly[2] * dt * dt;
+                    resid[i] = (theta[start + i] - theta[start]) - fitY;
+                    rSqSum += resid[i] * resid[i];
+                }
+                double residVar = rSqSum / Math.max(1, m - 3);
+
+                double fs = (m - 1) / Math.max(0.05, t[n - 1] - t[start]);
+                double f1x = meanOmega / TWO_PI;
+                double f7x = 7.0 * f1x;
+                double g1x = (f1x < 0.45 * fs) ? goertzelAmp(resid, fs, f1x) : 0.0;
+                double g7x = (f7x < 0.45 * fs) ? goertzelAmp(resid, fs, f7x) : 0.0;
+
+                double pHz = 0.0;
+                double pAmp = 0.0;
+                double maxScanHz = Math.min(95.0, 0.44 * fs);
+                for (double f = 15.0; f <= maxScanHz; f += 2.5) {
+                    // Exclude narrow neighborhood of 1x shaft speed when scanning torsional modes
+                    if (Math.abs(f - f1x) < 4.0) continue;
+                    double amp = goertzelAmp(resid, fs, f);
+                    if (amp > pAmp) {
+                        pAmp = amp;
+                        pHz = f;
+                    }
+                }
+
+                max1x = Math.max(max1x, g1x);
+                max7x = Math.max(max7x, g7x);
+                if (pAmp > peakResRad) {
+                    peakResRad = pAmp;
+                    peakResHz = pHz;
+                }
+
+                plateaus.add(new PlateauSample(duty, meanV, meanOmega, meanAccel,
+                        curAmps, residVar, g1x, g7x, pHz, pAmp));
+            }
+
+            if (plateaus.size() < 3) {
+                return new DcmNoiseResult(0.12, 0.70, false, 0.0, 0.0,
+                        0.00045, 0.035, max1x, max7x, peakResHz, peakResRad, plateaus);
+            }
+
+            // 1. Evaluate linear CCM baseline RMS (both duty and voltage, compensating any
+            //    residual slow DCM settling acceleration via +kA * meanAccelRadS2)
+            double linDutySq = 0.0;
+            double linVoltSq = 0.0;
+            for (PlateauSample pl : plateaus) {
+                double vTarget = ExtakeController.steadyStateVoltage(pl.meanOmegaRadS, baseParams)
+                        + baseParams.kAVoltsPerRadS2 * pl.meanAccelRadS2;
+                double uLin = clamp(vTarget / Math.max(4.0, pl.meanBusVoltage), 0.0, 1.0);
+                double dErr = uLin - pl.duty;
+                linDutySq += dErr * dErr;
+                double vErr = pl.duty * pl.meanBusVoltage - vTarget;
+                linVoltSq += vErr * vErr;
+            }
+            double linearDutyRms = Math.sqrt(linDutySq / plateaus.size());
+            double linearRms = Math.sqrt(linVoltSq / plateaus.size());
+
+            // 2. Grid + coordinate refinement over (gamma, V_D) minimizing inverse duty RMS
+            //    (weights deep-DCM and CCM equally in the controller's actual PWM domain!)
+            double bestDutyRms = linearDutyRms;
+            double bestVoltRms = linearRms;
+            double bestGamma = 0.0; // <= 0 means linear CCM
+            double bestVd = 0.70;
+            boolean bestFast = false;
+
+            for (int modeIdx = 0; modeIdx < 2; modeIdx++) {
+                boolean fast = (modeIdx == 1);
+                double localBestDutyRms = Double.POSITIVE_INFINITY;
+                double localGamma = 0.12;
+                double localVd = 0.70;
+
+                // Coarse log-grid over gamma in [0.004, 4.0], physical MOSFET body diode V_D in [0.45, 1.25] V
+                for (int gi = 0; gi <= 36; gi++) {
+                    double gamma = 0.004 * Math.pow(1000.0, gi / 36.0);
+                    for (int vi = 0; vi <= 16; vi++) {
+                        double vd = 0.45 + vi * 0.05;
+                        double dRms = evaluateDcmPlateauDutyRms(plateaus, baseParams, gamma, vd, fast);
+                        if (dRms < localBestDutyRms) {
+                            localBestDutyRms = dRms;
+                            localGamma = gamma;
+                            localVd = vd;
+                        }
+                    }
+                }
+
+                // Local coordinate refinement around best coarse point
+                double gStep = localGamma * 0.25;
+                double vStep = 0.04;
+                for (int iter = 0; iter < 8; iter++) {
+                    for (int sg : new int[]{-1, 0, 1}) {
+                        for (int sv : new int[]{-1, 0, 1}) {
+                            double gCand = clamp(localGamma + sg * gStep, 0.002, 8.0);
+                            double vCand = clamp(localVd + sv * vStep, 0.40, 1.35);
+                            double dRms = evaluateDcmPlateauDutyRms(plateaus, baseParams, gCand, vCand, fast);
+                            if (dRms < localBestDutyRms) {
+                                localBestDutyRms = dRms;
+                                localGamma = gCand;
+                                localVd = vCand;
+                            }
+                        }
+                    }
+                    gStep *= 0.55;
+                    vStep *= 0.55;
+                }
+
+                // Only adopt DCM model if linear CCM has non-negligible error (> 0.15 V / > 0.012 duty)
+                // AND DCM slashes duty RMS by >= 20% (prevents fitting DCM to millivolt noise).
+                double localVoltRms = evaluateDcmPlateauVoltRms(plateaus, baseParams, localGamma, localVd, fast);
+                if (linearRms > 0.15 && linearDutyRms > 0.012
+                        && localBestDutyRms < bestDutyRms && localBestDutyRms < 0.80 * linearDutyRms) {
+                    bestDutyRms = localBestDutyRms;
+                    bestVoltRms = localVoltRms;
+                    bestGamma = localGamma;
+                    bestVd = localVd;
+                    bestFast = fast;
+                }
+            }
+
+            // 3. Separate bulk-read timestamp jitter sigma_t and Hall noise sigma_Hall from:
+            //    residVar - quantVar = sigma_Hall^2 + (1e3 * sigma_t)^2 * (omega / 1e3)^2
+            //    (scaling omega to krad/s keeps X^T*X condition number ~5 instead of 10^11!)
+            List<double[]> nX = new ArrayList<>();
+            List<Double> nY = new ArrayList<>();
+            for (PlateauSample pl : plateaus) {
+                double excess = Math.max(0.0, pl.posResidualVarRad2 - quantVar);
+                double wKilo = pl.meanOmegaRadS * 1e-3;
+                nX.add(new double[]{1.0, wKilo * wKilo});
+                nY.add(excess);
+            }
+            double[] nBeta = solveNonNegativeHuberIrls(nX, nY, 2);
+            double hallNoiseRad = clamp(Math.sqrt(Math.max(0.0, nBeta[0])), 0.005, 0.15);
+            double bulkJitterSec = clamp(Math.sqrt(Math.max(0.0, nBeta[1])) * 1e-3, 0.0001, 0.003);
+
+            return new DcmNoiseResult(bestGamma, bestVd, bestFast, bestVoltRms, linearRms,
+                    bulkJitterSec, hallNoiseRad, max1x, max7x, peakResHz, peakResRad, plateaus);
+        }
+
+        private static double evaluateDcmPlateauDutyRms(
+                List<PlateauSample> plateaus, ExtakeController.Params base,
+                double gamma, double vd, boolean fastDecay
+        ) {
+            base.dcmGamma = gamma;
+            base.diodeDropVolts = vd;
+            base.dcmFastDecay = fastDecay;
+            double sq = 0.0;
+            for (PlateauSample pl : plateaus) {
+                double vTarget = ExtakeController.steadyStateVoltage(pl.meanOmegaRadS, base)
+                        + base.kAVoltsPerRadS2 * pl.meanAccelRadS2;
+                double uPred = ExtakeController.voltageToPower(
+                        vTarget, pl.meanOmegaRadS, pl.meanBusVoltage, false, base);
+                double err = uPred - pl.duty;
+                sq += err * err;
+            }
+            // Gentle physical prior toward silicon MOSFET body-diode drop (~0.72 V) breaks the
+            // flat (gamma, V_D) ridge when all steady-state flywheel plateaus lie inside DCM.
+            double vdReg = 0.015 * (vd - 0.72);
+            return Math.sqrt(sq / plateaus.size() + vdReg * vdReg);
+        }
+
+        private static double evaluateDcmPlateauVoltRms(
+                List<PlateauSample> plateaus, ExtakeController.Params base,
+                double gamma, double vd, boolean fastDecay
+        ) {
+            base.dcmGamma = gamma;
+            base.diodeDropVolts = vd;
+            base.dcmFastDecay = fastDecay;
+            double sq = 0.0;
+            for (PlateauSample pl : plateaus) {
+                double vTarget = ExtakeController.steadyStateVoltage(pl.meanOmegaRadS, base)
+                        + base.kAVoltsPerRadS2 * pl.meanAccelRadS2;
+                double vPred = ExtakeController.powerToEffectiveVoltage(
+                        pl.duty, pl.meanOmegaRadS, pl.meanBusVoltage, base);
+                double err = vPred - vTarget;
+                sq += err * err;
+            }
+            return Math.sqrt(sq / plateaus.size());
+        }
+
+        /**
+         * Stage 4: Synthesizes closed-form optimal {@link ExtakeController.Params} directly from
+         * identified plant, CCM/DCM, timing, and noise measurements.
+         */
+        public static CalibrationResult synthesizeCalibration(
+                Stage0Result stage0,
+                CoastFitResult coast,
+                CcmFitResult ccm,
+                BrakeFitResult brake,
+                DcmNoiseResult dcmNoise,
+                TurretCouplingResult turretCoupling,
+                double maxBrakeCurrentAmps
+        ) {
+            ExtakeController.Params p = new ExtakeController.Params();
+            p.ticksPerRev = TICKS_PER_REV;
+
+            p.coastC0RadS2 = coast.c0RadS2;
+            p.coastC1PerSec = coast.c1PerSec;
+            p.coastC2PerRad = coast.c2PerRad;
+
+            p.kAVoltsPerRadS2 = ccm.kA;
+            p.kEVoltsPerRadS = ccm.kE;
+            p.vBrushVolts = ccm.vBrush;
+            p.armatureResistanceOhms = ccm.rEffOhms;
+            p.batteryResistanceOhms = ccm.rBattOhms;
+
+            p.dcmGamma = dcmNoise.dcmGamma;
+            p.diodeDropVolts = dcmNoise.diodeDropVolts;
+            p.dcmFastDecay = dcmNoise.fastDecay;
+            p.reverseBrakeDiodeDropVolts = brake.tested ? brake.reverseDiodeDropVolts : 0.90;
+
+            p.transportDelaySec = ccm.tauEffSec;
+            p.nominalVoltage = clamp(stage0.restVocVolts, 11.5, 13.5);
+            p.maxAccelCurrentAmps = 14.0;
+            p.maxBrakeCurrentAmps = clamp(maxBrakeCurrentAmps, 6.0, 14.0);
+
+            p.bulkTimestampJitterSec = dcmNoise.bulkJitterSec;
+            p.hallNoiseRad = dcmNoise.hallNoiseRad;
+            p.turretDeltaDragPerRadS = turretCoupling.enabled ? turretCoupling.deltaDragPerRadS : 0.0;
+
+            // Size EKF covariances relative to empirical noise & loop rate
+            double dtNom = clamp(ccm.meanDtSec, 0.002, 0.015);
+            double wNom = 350.0; // ~1560 ticks/s (~3340 RPM)
+            double radPerTick = TWO_PI / TICKS_PER_REV;
+            double rNom = (radPerTick * radPerTick) / 12.0
+                    + Math.pow(wNom * p.bulkTimestampJitterSec, 2)
+                    + p.hallNoiseRad * p.hallNoiseRad;
+
+            // Exact continuous-time measurement spectral density S_theta = R_theta * dt (rad^2 * s).
+            // Optimal 2nd/3rd-order Kalman scaling: q_vel = S_theta * omega_o^4 (rad^2/s^3),
+            // q_dist = S_theta * omega_d^6 (rad^2/s^5) with omega_d = 0.48 * omega_o.
+            double sTheta = rNom * dtNom;
+            double omegaObs = clamp(Math.min(26.0, 0.20 / Math.max(0.004, ccm.tauEffSec)), 14.0, 26.0);
+            double omegaDist = 0.48 * omegaObs;
+            p.qVelQuietRadS2PerS = clamp(sTheta * Math.pow(omegaObs, 4), 25.0, 220.0);
+            p.qDistQuietRadS4PerS = clamp(sTheta * Math.pow(omegaDist, 6), 120.0, 1200.0);
+            p.qVelImpactRadS2PerS = Math.max(80_000.0, 1500.0 * p.qVelQuietRadS2PerS);
+
+            // Simulate steady-state EKF velocity std dev sigma_w at wNom
+            double sigmaW = computeSteadyStateEkfVelStd(p, wNom, dtNom);
+
+            // Size Scalar-DARE LQR r_u so:
+            //   1) Closed-loop hold bandwidth stays safely below delay & resonance ceilings
+            //   2) 3 * K_lqr * sigma_w stays comfortably inside steady-state cruise drag margin
+            double alphaNom = (p.kEVoltsPerRadS / p.kAVoltsPerRadS2)
+                    + p.coastC1PerSec + 2.0 * p.coastC2PerRad * wNom;
+            double aNom = Math.exp(-alphaNom * dtNom);
+            double bNom = ExtakeController.computeQ1(dtNom, alphaNom) / p.kAVoltsPerRadS2;
+
+            double maxHoldBw = Math.min(24.0, 0.30 / Math.max(0.004, p.transportDelaySec));
+            if (dcmNoise.peakResonanceRad > 0.04 && dcmNoise.peakResonanceHz > 15.0) {
+                maxHoldBw = Math.min(maxHoldBw, (TWO_PI * dcmNoise.peakResonanceHz) / 4.0);
+            }
+            double kMaxBw = Math.max(0.005, (aNom - Math.exp(-maxHoldBw * dtNom)) / Math.max(1e-9, bNom));
+            double dragHeadroom = Math.max(0.4,
+                    ExtakeController.steadyStateVoltage(wNom, p) - ExtakeController.coastEffectiveVoltage(wNom, p));
+            double kMaxRipple = (0.35 * dragHeadroom) / Math.max(0.5, 3.0 * sigmaW);
+            double targetK = clamp(Math.min(kMaxBw, kMaxRipple), 0.008, 0.14);
+
+            // Solve inverse DARE for r_u (with q_e = 1.0) matching targetK
+            p.lqrQe = 1.0;
+            p.lqrRu = solveRuForTargetGain(aNom, bNom, targetK);
+
+            // Ground hysteretic mode thresholds in exact sigma_w & minimum reverse-brake step
+            double minRevDrop = Math.max(0.0,
+                    (ExtakeController.coastEffectiveVoltage(wNom, p) - p.reverseBrakeDiodeDropVolts)
+                            * (dtNom / p.kAVoltsPerRadS2));
+
+            p.landingPole = 0.18;
+            p.overshootGuardRadS = clamp(0.85 * sigmaW, 0.8, 3.5);
+            p.holdEnterTolRadS = clamp(2.0 * sigmaW, 2.5, 6.0);
+            p.holdExitTolRadS = Math.max(2.6 * p.holdEnterTolRadS, 9.0);
+            p.brakeEngageTolRadS = clamp(Math.max(1.8 * p.holdEnterTolRadS, 1.5 * minRevDrop), 8.0, 26.0);
+            p.brakeReleaseTolRadS = clamp(0.35 * p.brakeEngageTolRadS, 2.5, 8.0);
+
+            p.readyVelTolRadS = clamp(2.8 * sigmaW, 3.5, 9.0);
+            p.readyAccelTolRadS2 = 160.0;
+            p.readyDwellSec = 0.020;
+
+            return new CalibrationResult(stage0, coast, ccm, brake, dcmNoise, turretCoupling, p);
+        }
+
+        private static double computeSteadyStateEkfVelStd(ExtakeController.Params p, double wNom, double dt) {
+            double alpha = (p.kEVoltsPerRadS / p.kAVoltsPerRadS2)
+                    + p.coastC1PerSec + 2.0 * p.coastC2PerRad * wNom;
+            double e = Math.exp(-alpha * dt);
+            double q1 = ExtakeController.computeQ1(dt, alpha);
+            double q2 = ExtakeController.computeQ2(dt, alpha);
+            double radPerTick = TWO_PI / Math.max(1.0, p.ticksPerRev);
+            double rTheta = (radPerTick * radPerTick) / 12.0
+                    + Math.pow(wNom * p.bulkTimestampJitterSec, 2)
+                    + p.hallNoiseRad * p.hallNoiseRad;
+
+            double p00 = 0.05, p01 = 0.0, p02 = 0.0, p11 = 400.0, p12 = 0.0, p22 = 4000.0;
+            double qDt = p.qVelQuietRadS2PerS * dt;
+            double q00 = (qDt * dt * dt) / 3.0;
+            double q01 = 0.5 * qDt * dt;
+            double q11 = qDt;
+            double q22 = p.qDistQuietRadS4PerS * dt;
+
+            for (int iter = 0; iter < 300; iter++) {
+                double t00 = p00 + q1 * p01 - q2 * p02;
+                double t01 = p01 + q1 * p11 - q2 * p12;
+                double t02 = p02 + q1 * p12 - q2 * p22;
+                double t11 = e * p11 - q1 * p12;
+                double t12 = e * p12 - q1 * p22;
+
+                double pm00 = t00 + q1 * t01 - q2 * t02 + q00;
+                double pm01 = e * t01 - q1 * t02 + q01;
+                double pm02 = t02;
+                double pm11 = e * t11 - q1 * t12 + q11;
+                double pm12 = t12;
+                double pm22 = p22 + q22;
+
+                double s = Math.max(1e-12, pm00 + rTheta);
+                double k0 = pm00 / s;
+                double k1 = pm01 / s;
+                double k2 = pm02 / s;
+
+                double m0 = 1.0 - k0;
+                double a00 = m0 * pm00, a01 = m0 * pm01, a02 = m0 * pm02;
+                double a10 = pm01 - k1 * pm00, a11 = pm11 - k1 * pm01, a12 = pm12 - k1 * pm02;
+                double a20 = pm02 - k2 * pm00, a22 = pm22 - k2 * pm02;
+
+                p00 = Math.max(1e-10, a00 * m0 + rTheta * k0 * k0);
+                p01 = -a00 * k1 + a01 + rTheta * k0 * k1;
+                p02 = -a00 * k2 + a02 + rTheta * k0 * k2;
+                p11 = Math.max(1e-6, -a10 * k1 + a11 + rTheta * k1 * k1);
+                p12 = -a10 * k2 + a12 + rTheta * k1 * k2;
+                p22 = Math.max(1e-4, -a20 * k2 + a22 + rTheta * k2 * k2);
+            }
+            return Math.sqrt(Math.max(1e-6, p11));
+        }
+
+        private static double solveRuForTargetGain(double a, double b, double targetK) {
+            // Bisection on log(r_u) over [1e-2, 1e6] so computeScalarDareGain(a, b, 1, rU) == targetK
+            double lo = -2.0;
+            double hi = 6.0;
+            for (int i = 0; i < 32; i++) {
+                double mid = 0.5 * (lo + hi);
+                double k = ExtakeController.computeScalarDareGain(a, b, 1.0, Math.pow(10.0, mid));
+                if (k > targetK) {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            return Math.pow(10.0, 0.5 * (lo + hi));
+        }
+
+        public static VerifySummary summarizeVerify(
+                List<StepVerifyMetric> steps, boolean idleCoastOk, double busV
+        ) {
+            return new VerifySummary(steps, idleCoastOk, busV);
+        }
+
+        /** Formats a ready-to-paste {@code Configuration.java} constants block + diagnostic summary. */
+        public static String formatConfigurationSnippet(
+                CalibrationResult res, VerifySummary verify, ShotTuneResult shot
+        ) {
+            ExtakeController.Params p = res.params;
+            StringBuilder sb = new StringBuilder(1400);
+            sb.append("// === CalibrateExtakeController Summary ===\n");
+            sb.append(String.format(Locale.US,
+                    "// Coast R^2=%.4f (n=%d) | CCM R^2=%.4f (n=%d) | DCM RMS=%.3fV (Linear=%.3fV)\n",
+                    res.coast.rSquared, res.coast.windowCount,
+                    res.ccm.rSquared, res.ccm.windowCount,
+                    res.dcmNoise.modelRmsVolts, res.dcmNoise.linearRmsVolts));
+            sb.append(String.format(Locale.US,
+                    "// Brake: tested=%s VdRev=%.2fV kARatio=%.2f slipWarn=%s | ResPk=%.3frad @ %.1fHz\n",
+                    res.brake.tested, res.brake.reverseDiodeDropVolts, res.brake.brakeKaRatio,
+                    res.brake.beltSlipWarning, res.dcmNoise.peakResonanceRad, res.dcmNoise.peakResonanceHz));
+            if (verify != null) {
+                for (StepVerifyMetric m : verify.steps) {
+                    sb.append(String.format(Locale.US,
+                            "// Verify [%s]: rise=%.0fms (T*=%.0fms, %.1f%%) os=%.1f t/s holdRMS=%.1f t/s\n",
+                            m.label, m.riseTimeSec * 1000.0, m.pontryaginMinSec * 1000.0,
+                            m.speedEfficiencyPct, m.overshootTicksS, m.holdRmsTicksS));
+                }
+                sb.append(String.format(Locale.US, "// Idle FLOAT zero-power verified=%s\n",
+                        verify.idleCoastZeroPowerOk));
+            }
+            if (shot != null && shot.enabled) {
+                sb.append(String.format(Locale.US,
+                        "// Shots (%d): meanDrop=%.0f t/s meanRec=%.0fms maxPostOS=%.0f t/s\n",
+                        shot.shotCount, shot.meanDropTicksS, shot.meanRecoverySec * 1000.0,
+                        shot.maxPostShotOvershootTicksS));
+            }
+            sb.append("// Paste into Configuration.java:\n");
+            sb.append(String.format(Locale.US, "public static double EXTAKE_COAST_C0_RAD_S2 = %.4f;\n", p.coastC0RadS2));
+            sb.append(String.format(Locale.US, "public static double EXTAKE_COAST_C1_PER_SEC = %.5f;\n", p.coastC1PerSec));
+            sb.append(String.format(Locale.US, "public static double EXTAKE_COAST_C2_PER_RAD = %.7f;\n", p.coastC2PerRad));
+            sb.append(String.format(Locale.US, "public static double EXTAKE_KA_V_PER_RAD_S2 = %.6f;\n", p.kAVoltsPerRadS2));
+            sb.append(String.format(Locale.US, "public static double EXTAKE_KE_V_PER_RAD_S = %.6f;\n", p.kEVoltsPerRadS));
+            sb.append(String.format(Locale.US, "public static double EXTAKE_VBRUSH_V = %.4f;\n", p.vBrushVolts));
+            sb.append(String.format(Locale.US, "public static double EXTAKE_ARMATURE_OHM = %.4f;\n", p.armatureResistanceOhms));
+            sb.append(String.format(Locale.US, "public static double EXTAKE_BATTERY_OHM = %.4f;\n", p.batteryResistanceOhms));
+            sb.append(String.format(Locale.US, "public static double EXTAKE_DCM_GAMMA = %.5f;\n", p.dcmGamma));
+            sb.append(String.format(Locale.US, "public static double EXTAKE_DIODE_DROP_V = %.4f;\n", p.diodeDropVolts));
+            sb.append(String.format(Locale.US, "public static boolean EXTAKE_DCM_FAST_DECAY = %s;\n", p.dcmFastDecay));
+            sb.append(String.format(Locale.US, "public static double EXTAKE_REV_BRAKE_DIODE_V = %.4f;\n", p.reverseBrakeDiodeDropVolts));
+            sb.append(String.format(Locale.US, "public static double EXTAKE_TRANSPORT_DELAY_SEC = %.5f;\n", p.transportDelaySec));
+            sb.append(String.format(Locale.US, "public static double EXTAKE_MAX_ACCEL_CURRENT_A = %.2f;\n", p.maxAccelCurrentAmps));
+            sb.append(String.format(Locale.US, "public static double EXTAKE_MAX_BRAKE_CURRENT_A = %.2f;\n", p.maxBrakeCurrentAmps));
+            sb.append(String.format(Locale.US, "public static double EXTAKE_BULK_JITTER_SEC = %.6f;\n", p.bulkTimestampJitterSec));
+            sb.append(String.format(Locale.US, "public static double EXTAKE_HALL_NOISE_RAD = %.5f;\n", p.hallNoiseRad));
+            sb.append(String.format(Locale.US, "public static double EXTAKE_Q_VEL_QUIET = %.2f;\n", p.qVelQuietRadS2PerS));
+            sb.append(String.format(Locale.US, "public static double EXTAKE_Q_DIST_QUIET = %.2f;\n", p.qDistQuietRadS4PerS));
+            sb.append(String.format(Locale.US, "public static double EXTAKE_Q_VEL_IMPACT = %.1f;\n", p.qVelImpactRadS2PerS));
+            sb.append(String.format(Locale.US, "public static double EXTAKE_LQR_QE = %.3f;\n", p.lqrQe));
+            sb.append(String.format(Locale.US, "public static double EXTAKE_LQR_RU = %.3f;\n", p.lqrRu));
+            sb.append(String.format(Locale.US, "public static double EXTAKE_LANDING_POLE = %.3f;\n", p.landingPole));
+            sb.append(String.format(Locale.US, "public static double EXTAKE_OVERSHOOT_GUARD_RAD_S = %.3f;\n", p.overshootGuardRadS));
+            sb.append(String.format(Locale.US, "public static double EXTAKE_HOLD_ENTER_RAD_S = %.3f;\n", p.holdEnterTolRadS));
+            sb.append(String.format(Locale.US, "public static double EXTAKE_HOLD_EXIT_RAD_S = %.3f;\n", p.holdExitTolRadS));
+            sb.append(String.format(Locale.US, "public static double EXTAKE_BRAKE_ENGAGE_RAD_S = %.3f;\n", p.brakeEngageTolRadS));
+            sb.append(String.format(Locale.US, "public static double EXTAKE_BRAKE_RELEASE_RAD_S = %.3f;\n", p.brakeReleaseTolRadS));
+            sb.append(String.format(Locale.US, "public static double EXTAKE_TURRET_DELTA_DRAG_PER_RAD_S = %.4f;\n", p.turretDeltaDragPerRadS));
+            sb.append(String.format(Locale.US, "public static double EXTAKE_SHOT_FEED_BOOST_V = %.4f;\n", p.shotFeedBoostVolts));
+            sb.append(String.format(Locale.US, "public static double EXTAKE_SHOT_FEED_PULSE_SEC = %.4f;\n", p.shotFeedPulseSec));
+            return sb.toString();
+        }
+
+        // --- Signal Processing & Robust Linear Algebra Utilities ---
+
+        private static void extractUnwrappedTimePos(
+                List<TimeSample> trace, double radPerTick, double[] tOut, double[] thetaOut
+        ) {
+            int prevTicks = trace.get(0).encoderTicks;
+            double pos = 0.0;
+            for (int i = 0; i < trace.size(); i++) {
+                TimeSample s = trace.get(i);
+                int dticks = s.encoderTicks - prevTicks;
+                prevTicks = s.encoderTicks;
+                pos += dticks * radPerTick;
+                tOut[i] = s.tSec;
+                thetaOut[i] = pos;
+            }
+        }
+
+        /**
+         * Symmetric local quadratic Savitzky-Golay velocity estimator on non-uniformly sampled
+         * unwrapped position {@code theta(t)}: zero phase lag and zero acceleration bias.
+         */
+        static double[] estimateZeroLagVelocity(double[] t, double[] theta, double halfWinSec) {
+            int n = t.length;
+            double[] vel = new double[n];
+            for (int i = 0; i < n; i++) {
+                double ti = t[i];
+                int lo = i;
+                while (lo > 0 && ti - t[lo - 1] <= halfWinSec) lo--;
+                int hi = i;
+                while (hi < n - 1 && t[hi + 1] - ti <= halfWinSec) hi++;
+
+                // Ensure at least 5 samples for a well-conditioned quadratic fit
+                while (hi - lo < 4 && (lo > 0 || hi < n - 1)) {
+                    if (lo > 0) lo--;
+                    if (hi < n - 1) hi++;
+                }
+
+                // Normal equations for theta(tau) = a0 + a1*tau + a2*tau^2
+                double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0, s4 = 0.0;
+                double y0 = 0.0, y1 = 0.0, y2 = 0.0;
+                for (int k = lo; k <= hi; k++) {
+                    double d = t[k] - ti;
+                    double d2 = d * d;
+                    double y = theta[k] - theta[i];
+                    s0 += 1.0;
+                    s1 += d;
+                    s2 += d2;
+                    s3 += d2 * d;
+                    s4 += d2 * d2;
+                    y0 += y;
+                    y1 += y * d;
+                    y2 += y * d2;
+                }
+                double[][] a = {
+                        {s0, s1, s2},
+                        {s1, s2, s3},
+                        {s2, s3, s4}
+                };
+                double[] b = {y0, y1, y2};
+                double[] sol = solveLinearSystem(a, b);
+                if (sol != null && Double.isFinite(sol[1])) {
+                    vel[i] = sol[1];
+                } else {
+                    double denom = Math.max(1e-6, t[hi] - t[lo]);
+                    vel[i] = (theta[hi] - theta[lo]) / denom;
+                }
+            }
+            return vel;
+        }
+
+        private static double integrateSquared(double[] t, double[] omega, int a, int b) {
+            double sum = 0.0;
+            for (int i = a; i < b; i++) {
+                double dt = t[i + 1] - t[i];
+                sum += 0.5 * (omega[i] * omega[i] + omega[i + 1] * omega[i + 1]) * dt;
+            }
+            return sum;
+        }
+
+        private static double integrateShifted(double[] t, double[] vals, int a, int b, double delay) {
+            double sum = 0.0;
+            for (int i = a; i < b; i++) {
+                double dt = t[i + 1] - t[i];
+                double v0 = sampleAtTime(t, vals, t[i] - delay);
+                double v1 = sampleAtTime(t, vals, t[i + 1] - delay);
+                sum += 0.5 * (v0 + v1) * dt;
+            }
+            return sum;
+        }
+
+        private static double computeActiveDuration(double[] t, double[] cmdV, int a, int b, double delay) {
+            double active = 0.0;
+            for (int i = a; i < b; i++) {
+                double dt = t[i + 1] - t[i];
+                double vMid = sampleAtTime(t, cmdV, 0.5 * (t[i] + t[i + 1]) - delay);
+                if (vMid > 4.0) {
+                    active += dt;
+                }
+            }
+            return active;
+        }
+
+        private static double sampleAtTime(double[] t, double[] vals, double queryT) {
+            int n = t.length;
+            if (queryT <= t[0]) return vals[0];
+            if (queryT >= t[n - 1]) return vals[n - 1];
+            int lo = 0;
+            int hi = n - 1;
+            while (hi - lo > 1) {
+                int mid = (lo + hi) >>> 1;
+                if (t[mid] <= queryT) lo = mid;
+                else hi = mid;
+            }
+            double span = Math.max(1e-9, t[hi] - t[lo]);
+            double frac = (queryT - t[lo]) / span;
+            return vals[lo] + frac * (vals[hi] - vals[lo]);
+        }
+
+        static double goertzelAmp(double[] samples, double sampleRateHz, double targetFreqHz) {
+            int n = samples.length;
+            if (n < 8 || targetFreqHz <= 0.0 || targetFreqHz >= 0.5 * sampleRateHz) return 0.0;
+            double omega = (TWO_PI * targetFreqHz) / sampleRateHz;
+            double coeff = 2.0 * Math.cos(omega);
+            double sPrev = 0.0;
+            double sPrev2 = 0.0;
+            // Hann window reduces spectral leakage across non-integer cycles
+            double winSum = 0.0;
+            for (int i = 0; i < n; i++) {
+                double w = 0.5 * (1.0 - Math.cos(TWO_PI * i / (n - 1)));
+                winSum += w;
+                double s = samples[i] * w + coeff * sPrev - sPrev2;
+                sPrev2 = sPrev;
+                sPrev = s;
+            }
+            double real = sPrev - sPrev2 * Math.cos(omega);
+            double imag = sPrev2 * Math.sin(omega);
+            return (2.0 * Math.hypot(real, imag)) / Math.max(1e-9, winSum);
+        }
+
+        static double[] solveNonNegativeHuberIrls(List<double[]> rowsX, List<Double> rowsY, int cols) {
+            boolean[] active = new boolean[cols];
+            Arrays.fill(active, true);
+            double[] full = new double[cols];
+
+            for (int pass = 0; pass < cols; pass++) {
+                int activeCount = 0;
+                for (boolean a : active) if (a) activeCount++;
+                if (activeCount == 0) return new double[cols];
+
+                int[] map = new int[activeCount];
+                int idx = 0;
+                for (int c = 0; c < cols; c++) if (active[c]) map[idx++] = c;
+
+                List<double[]> subX = new ArrayList<>(rowsX.size());
+                for (double[] row : rowsX) {
+                    double[] sub = new double[activeCount];
+                    for (int j = 0; j < activeCount; j++) sub[j] = row[map[j]];
+                    subX.add(sub);
+                }
+
+                double[] subBeta = solveHuberIrls(subX, rowsY, activeCount);
+                Arrays.fill(full, 0.0);
+                int worstNeg = -1;
+                double worstVal = 0.0;
+                for (int j = 0; j < activeCount; j++) {
+                    full[map[j]] = subBeta[j];
+                    if (subBeta[j] < worstVal) {
+                        worstVal = subBeta[j];
+                        worstNeg = map[j];
+                    }
+                }
+                if (worstNeg < 0) return full;
+                active[worstNeg] = false;
+            }
+            for (int c = 0; c < cols; c++) full[c] = Math.max(0.0, full[c]);
+            return full;
+        }
+
+        static double[] solveHuberIrls(List<double[]> rowsX, List<Double> rowsY, int cols) {
+            int m = rowsX.size();
+            double[] weights = new double[m];
+            Arrays.fill(weights, 1.0);
+            double[] beta = new double[cols];
+            double[] resid = new double[m];
+
+            for (int iter = 0; iter < 12; iter++) {
+                double[][] xtx = new double[cols][cols];
+                double[] xty = new double[cols];
+                for (int i = 0; i < m; i++) {
+                    double[] x = rowsX.get(i);
+                    double w = weights[i];
+                    double y = rowsY.get(i);
+                    for (int r = 0; r < cols; r++) {
+                        xty[r] += w * x[r] * y;
+                        for (int c = r; c < cols; c++) {
+                            xtx[r][c] += w * x[r] * x[c];
+                        }
+                    }
+                }
+                for (int r = 0; r < cols; r++) {
+                    for (int c = 0; c < r; c++) xtx[r][c] = xtx[c][r];
+                    xtx[r][r] += 1e-12;
+                }
+                double[] sol = solveLinearSystem(xtx, xty);
+                if (sol == null) break;
+                beta = sol;
+
+                double[] absRes = new double[m];
+                for (int i = 0; i < m; i++) {
+                    double[] x = rowsX.get(i);
+                    double pred = 0.0;
+                    for (int c = 0; c < cols; c++) pred += x[c] * beta[c];
+                    resid[i] = rowsY.get(i) - pred;
+                    absRes[i] = Math.abs(resid[i]);
+                }
+                Arrays.sort(absRes);
+                double mad = absRes[m / 2];
+                double delta = Math.max(1e-6, 1.345 * 1.4826 * mad);
+                for (int i = 0; i < m; i++) {
+                    double ar = Math.abs(resid[i]);
+                    weights[i] = (ar <= delta) ? 1.0 : (delta / ar);
+                }
+            }
+            return beta;
+        }
+
+        private static double[] solveLinearSystem(double[][] aIn, double[] bIn) {
+            int n = bIn.length;
+            double[][] a = new double[n][n];
+            double[] b = Arrays.copyOf(bIn, n);
+            for (int i = 0; i < n; i++) a[i] = Arrays.copyOf(aIn[i], n);
+
+            for (int col = 0; col < n; col++) {
+                int piv = col;
+                double maxAbs = Math.abs(a[col][col]);
+                for (int row = col + 1; row < n; row++) {
+                    double v = Math.abs(a[row][col]);
+                    if (v > maxAbs) {
+                        maxAbs = v;
+                        piv = row;
+                    }
+                }
+                if (maxAbs < 1e-15) return null;
+                if (piv != col) {
+                    double[] tmp = a[col];
+                    a[col] = a[piv];
+                    a[piv] = tmp;
+                    double tb = b[col];
+                    b[col] = b[piv];
+                    b[piv] = tb;
+                }
+                double diag = a[col][col];
+                for (int row = col + 1; row < n; row++) {
+                    double f = a[row][col] / diag;
+                    b[row] -= f * b[col];
+                    for (int k = col + 1; k < n; k++) {
+                        a[row][k] -= f * a[col][k];
+                    }
+                }
+            }
+
+            double[] x = new double[n];
+            for (int row = n - 1; row >= 0; row--) {
+                double sum = b[row];
+                for (int k = row + 1; k < n; k++) sum -= a[row][k] * x[k];
+                x[row] = sum / a[row][row];
+            }
+            return x;
+        }
+
+        private static double computeRmsResidual(List<double[]> rowsX, List<Double> rowsY, double[] beta) {
+            double sq = 0.0;
+            for (int i = 0; i < rowsX.size(); i++) {
+                double[] x = rowsX.get(i);
+                double pred = 0.0;
+                for (int c = 0; c < beta.length; c++) pred += x[c] * beta[c];
+                double e = rowsY.get(i) - pred;
+                sq += e * e;
+            }
+            return Math.sqrt(sq / Math.max(1, rowsX.size()));
+        }
+
+        private static double computeRSquared(List<double[]> rowsX, List<Double> rowsY, double[] beta) {
+            double meanY = mean(rowsY);
+            double ssRes = 0.0;
+            double ssTot = 0.0;
+            for (int i = 0; i < rowsX.size(); i++) {
+                double[] x = rowsX.get(i);
+                double pred = 0.0;
+                for (int c = 0; c < beta.length; c++) pred += x[c] * beta[c];
+                double y = rowsY.get(i);
+                ssRes += (y - pred) * (y - pred);
+                ssTot += (y - meanY) * (y - meanY);
+            }
+            return (ssTot > 1e-12) ? (1.0 - ssRes / ssTot) : 0.0;
+        }
+
+        static double median(List<Double> values) {
+            if (values == null || values.isEmpty()) return 0.0;
+            double[] arr = new double[values.size()];
+            for (int i = 0; i < values.size(); i++) arr[i] = values.get(i);
+            Arrays.sort(arr);
+            int mid = arr.length / 2;
+            return (arr.length % 2 == 1) ? arr[mid] : 0.5 * (arr[mid - 1] + arr[mid]);
+        }
+
+        static double mean(List<Double> values) {
+            if (values == null || values.isEmpty()) return 0.0;
+            double s = 0.0;
+            for (double v : values) s += v;
+            return s / values.size();
+        }
+
+        static double rms(List<Double> values) {
+            if (values == null || values.isEmpty()) return 0.0;
+            double s = 0.0;
+            for (double v : values) s += v * v;
+            return Math.sqrt(s / values.size());
+        }
+
+        static double stdDev(List<Double> values, double mean) {
+            if (values == null || values.size() < 2) return 0.0;
+            double s = 0.0;
+            for (double v : values) {
+                double d = v - mean;
+                s += d * d;
+            }
+            return Math.sqrt(s / (values.size() - 1));
+        }
+
+        static double max(List<Double> values) {
+            if (values == null || values.isEmpty()) return 0.0;
+            double m = Double.NEGATIVE_INFINITY;
+            for (double v : values) m = Math.max(m, v);
+            return m;
+        }
+
+        private static double clamp(double v, double lo, double hi) {
+            return Math.max(lo, Math.min(hi, v));
+        }
+    }
+}

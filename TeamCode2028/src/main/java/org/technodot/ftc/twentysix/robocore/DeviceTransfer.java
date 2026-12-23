@@ -37,4 +37,9 @@ public class DeviceTransfer extends Device {
     public static void close() {
         transferPos = Configuration.INTAKE_TRANSFER_POSITION_CLOSED;
     }
+
+    /** True when the transfer servo is currently commanded to the open/feeding position. */
+    public static boolean isOpen() {
+        return Math.abs(transferPos - Configuration.INTAKE_TRANSFER_POSITION_OPEN) < 1e-4;
+    }
 }
