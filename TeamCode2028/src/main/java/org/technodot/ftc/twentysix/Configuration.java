@@ -123,7 +123,7 @@ public class Configuration {
     // Timing, current caps & empirical 28-CPR noise model
     public static double EXTAKE_TRANSPORT_DELAY_SEC = 0.0055;
     public static double EXTAKE_MAX_ACCEL_CURRENT_A = 14.0;
-    public static double EXTAKE_MAX_BRAKE_CURRENT_A = 0.0;
+    public static double EXTAKE_MAX_BRAKE_CURRENT_A = 6.0;
     public static double EXTAKE_BULK_JITTER_SEC = 0.00026;
     public static double EXTAKE_HALL_NOISE_RAD = 0.020;
 
