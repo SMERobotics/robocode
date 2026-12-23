@@ -114,11 +114,11 @@ public class Configuration {
     public static double EXTAKE_BATTERY_OHM = 0.164;
 
     // Stage 2B & 3A: VNH5050 CCM/DCM actuator & braking model (0 A = belt-safe FLOAT coast;
-    // Runs 3-4 also verified 6.0 A active plugging at Vd_rev=0.05 V with slip=false if desired)
+    // Runs 3, 4 & 8 verified 6.0 A active plugging at Vd_rev~0.02 V with slip=false -> ~390 ms decel)
     public static double EXTAKE_DCM_GAMMA = 2.20;
     public static double EXTAKE_DIODE_DROP_V = 0.72;
     public static boolean EXTAKE_DCM_FAST_DECAY = false;
-    public static double EXTAKE_REV_BRAKE_DIODE_V = 0.05;
+    public static double EXTAKE_REV_BRAKE_DIODE_V = 0.02;
 
     // Timing, current caps & empirical 28-CPR noise model
     public static double EXTAKE_TRANSPORT_DELAY_SEC = 0.0055;
@@ -141,11 +141,12 @@ public class Configuration {
     public static double EXTAKE_BRAKE_RELEASE_RAD_S = 7.4;
 
     // Stage 3B & 5: Optional turret gyroscopic drag & transfer shot-feed preview
-    // Tuned from 4 real shots: feed delay 237 +- 10 ms, single-ball drop 97 t/s over ~45 ms
+    // Tuned from 8 real shots across 2 sessions: -38 t/s crossing at ~228 +- 8 ms -> physical touch ~208 ms,
+    // leading by ~14 ms (transport + current ramp) gives 0.194 s delay; single-ball drop ~97 t/s over ~45 ms.
     public static double EXTAKE_TURRET_DELTA_DRAG_PER_RAD_S = 0.0;
-    public static double EXTAKE_SHOT_FEED_BOOST_V = 2.85;
+    public static double EXTAKE_SHOT_FEED_BOOST_V = 3.00;
     public static double EXTAKE_SHOT_FEED_PULSE_SEC = 0.045;
-    public static double EXTAKE_SHOT_FEED_DELAY_SEC = 0.220;
+    public static double EXTAKE_SHOT_FEED_DELAY_SEC = 0.194;
 
     /** Builds an {@link ExtakeController.Params} instance populated from the calibrated constants above. */
     public static ExtakeController.Params buildExtakeParams() {

@@ -1315,12 +1315,15 @@ public class CalibrateExtakeController extends LinearOpMode {
                         || elapsed >= 1.60;
                 if (doneRecovering) {
                     double rec = Double.isNaN(recoverySec) ? elapsed : recoverySec;
-                    double feedDelay = Math.max(0.0, contactSec - feedOpenSec);
+                    double rawFeedDelay = Math.max(0.0, contactSec - feedOpenSec);
                     if (dropSoFar >= MIN_LOG_DROP_TICKS_S
                             && rec >= MIN_SHOT_RECOVERY_SEC
-                            && feedDelay >= MIN_FEED_BLANKING_SEC) {
-                        // Add ~14 ms onset correction from first touch to crossing -38 ticks/s
-                        double contactDur = Range.clip((troughSec - contactSec) + 0.014, 0.015, 0.080);
+                            && rawFeedDelay >= MIN_FEED_BLANKING_SEC) {
+                        // Crossing -38 t/s in the quiet EKF lags actual first ball touch by ~20 ms;
+                        // back-date feedDelay and extend contactDur by 20 ms so boost aligns on touch!
+                        double onsetLagSec = 0.020;
+                        double feedDelay = Math.max(0.0, rawFeedDelay - onsetLagSec);
+                        double contactDur = Range.clip((troughSec - contactSec) + onsetLagSec, 0.020, 0.080);
                         double postOs = Math.max(0.0, maxPostVelTicksS - baselineVelTicksS);
                         ShotRecord sr = new ShotRecord(dropSoFar, feedDelay, contactDur, rec, postOs);
                         records.add(sr);
@@ -2064,7 +2067,9 @@ public class CalibrateExtakeController extends LinearOpMode {
                     clamp(bestKA, 0.001, 0.5),
                     clamp(bestKE, 0.008, 0.045),
                     clamp(vBrush, 0.0, 2.0),
-                    clamp(bestTau, 0.001, 0.020),
+                    // REV Control Hub bulk + Lynx + armature delay is physically >= 3.5 ms
+                    // (floor prevents random resting Hall-edge phase on heavy flywheels from yielding 1 ms)
+                    clamp(bestTau, 0.0035, 0.020),
                     rEff, rBatt, peakSag, bestR2, meanDt, bestWinCount);
         }
 
