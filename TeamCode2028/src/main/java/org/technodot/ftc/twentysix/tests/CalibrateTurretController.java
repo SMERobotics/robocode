@@ -730,7 +730,7 @@ public class CalibrateTurretController extends LinearOpMode {
         double bestStableWn = -1.0;
         double bestStableZeta = p.dampingRatio;
         double curWn = Range.clip(p.omegaN, minCandidateWn, maxCandidateWn);
-        double curZeta = Range.clip(p.dampingRatio, 1.0, 1.22);
+        double curZeta = Range.clip(p.dampingRatio, 1.0, 1.20);
 
         for (int iter = 0; iter < 5 && opModeIsActive(); iter++) {
             p.omegaN = curWn;
@@ -778,8 +778,8 @@ public class CalibrateTurretController extends LinearOpMode {
                 double nextWn = Math.min(maxCandidateWn, curWn * 1.15);
                 if (nextWn - curWn < 1.0) break;
                 curWn = nextWn;
-            } else if (smoothOvershoot && curZeta < 1.20) {
-                curZeta = Math.min(1.22, curZeta + 0.08);
+            } else if (smoothOvershoot && curZeta < 1.19) {
+                curZeta = Math.min(1.20, curZeta + 0.06);
             } else {
                 if (bestStableWn > 0.0) {
                     break; // Found upper stability edge
@@ -1532,8 +1532,8 @@ public class CalibrateTurretController extends LinearOpMode {
             // separately from conservative effective Nyquist phase lag tauEff (which includes ZOH
             // half-step lag 0.5*dt + p99 jitter margin for bounding omegaN).
             double rawTransportDelay = onsetDelays.isEmpty()
-                    ? 0.0020
-                    : clamp(median(onsetDelays), 0.0018, 0.0080);
+                    ? 0.0022
+                    : clamp(median(onsetDelays), 0.0022, 0.0080);
             double jitterMargin = 0.25 * Math.max(0.0, p99Dt - meanDt);
             double tauEff = clamp(Math.max(rawTransportDelay, 0.45 * meanDt) + 0.5 * meanDt + jitterMargin,
                     0.005, 0.030);
@@ -1855,7 +1855,7 @@ public class CalibrateTurretController extends LinearOpMode {
             double omegaNBound = Math.min(Math.min(omegaNDelay, omegaNEsoBound),
                     Math.min(omegaNNoise, omegaNBacklash));
             p.omegaN = clamp(omegaNBound, 16.0, 42.0);
-            p.dampingRatio = (qs.backlashDeg > 0.4) ? 1.08 : 1.0;
+            p.dampingRatio = (qs.backlashDeg > 0.4) ? (p.omegaN >= 20.5 ? 1.14 : 1.08) : 1.02;
 
             // ESO bandwidth: 2.4 * omegaN, bounded strictly by discrete observer stability
             p.omegaO = clamp(2.4 * p.omegaN, 32.0, Math.min(140.0, omegaOMaxDiscrete));
