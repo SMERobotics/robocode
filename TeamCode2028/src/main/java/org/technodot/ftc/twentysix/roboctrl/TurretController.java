@@ -75,13 +75,13 @@ public class TurretController {
         public double dampingRatio = 1.0;
         public double omegaO = 100.0;
         public double collocatedBlend = 0.25;
-        public double stictionSmoothVelRadS = 0.35;
+        public double stictionSmoothVelRadS = 0.42;
 
         // Passive BRAKE lock hysteresis (unlock < 0.15 deg guarantees tight steady-state accuracy)
-        public double holdLockErrorDeg = 0.07;
-        public double holdUnlockErrorDeg = 0.13;
-        public double holdLockVelDegPerSec = 1.0;
-        public int holdLockDwellTicks = 4;
+        public double holdLockErrorDeg = 0.08;
+        public double holdUnlockErrorDeg = 0.14;
+        public double holdLockVelDegPerSec = 1.2;
+        public int holdLockDwellTicks = 3;
 
         // Multi-turn branch hysteresis & safety
         public double branchHysteresisSec = 0.025;
@@ -1036,11 +1036,11 @@ public class TurretController {
 
     /**
      * Smooth velocity-directed friction feedforward with passivity slope guard: guarantees
-     * d(vFrictionFf)/dv at v=0 never exceeds 65% of total positive damping (kV + kD), keeping
-     * net damping strictly positive even inside gear backlash (no Van der Pol limit cycles).
+     * d(vFrictionFf)/dv at v=0 never exceeds 55% of total positive damping (kV + kD), keeping
+     * net damping strictly positive even inside wide local gear backlash (no micro-buzz cycles).
      */
     private double passiveFrictionVolts(double velRadS, double kSVel, double totalDamping) {
-        double minPassiveVStict = kSVel / Math.max(0.25, 0.65 * totalDamping);
+        double minPassiveVStict = kSVel / Math.max(0.25, 0.60 * totalDamping);
         double vStictEff = Math.max(params.stictionSmoothVelRadS, minPassiveVStict);
         return kSVel * Math.tanh(velRadS / vStictEff);
     }

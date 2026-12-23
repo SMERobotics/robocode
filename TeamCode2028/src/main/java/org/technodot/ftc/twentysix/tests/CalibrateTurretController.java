@@ -719,8 +719,9 @@ public class CalibrateTurretController extends LinearOpMode {
     private void runStage45ClosedLoopAutoTune(CalibrationResult res) {
         TurretController.Params p = res.params;
         double meanDt = Math.max(0.003, res.dynOff.meanDtSec);
-        double omegaOMax = Math.min(140.0, 0.62 / meanDt);
-        double maxCandidateWn = Math.min(42.0, omegaOMax / 2.3);
+        double p99Dt = Math.max(meanDt, res.dynOff.p99DtSec);
+        double omegaOMax = Math.min(140.0, Math.min(0.58 / meanDt, 0.84 / p99Dt));
+        double maxCandidateWn = Math.min(40.0, omegaOMax / 2.4);
         double minCandidateWn = 16.0;
 
         driveSlowlyToAngle(0.0, 85.0, "Stage 4.5: Centering for closed-loop auto-tune");
@@ -740,10 +741,11 @@ public class CalibrateTurretController extends LinearOpMode {
             probeCtrl.reset();
             DeviceEncoder.read();
 
-            // Bidirectional +/-45 deg stability & speed probe (1.45 s each so any breakaway nudge finishes before hold window)
+            // Bidirectional 0 <-> +75 deg stability & speed probe (spans 1x gear-runout sector so
+            // widest local backlash is tested directly; 1.45 s lets any breakaway nudge finish)
             StepVerifyMetric mCw = executeClosedLoopVerifyStep(
-                    probeCtrl, 45.0,
-                    String.format(Locale.US, "AutoTune[%d] wN=%.1f z=%.2f (+45)", iter + 1, curWn, curZeta), 1.45);
+                    probeCtrl, 75.0,
+                    String.format(Locale.US, "AutoTune[%d] wN=%.1f z=%.2f (+75)", iter + 1, curWn, curZeta), 1.45);
             StepVerifyMetric mCcw = executeClosedLoopVerifyStep(
                     probeCtrl, 0.0,
                     String.format(Locale.US, "AutoTune[%d] wN=%.1f z=%.2f (0)", iter + 1, curWn, curZeta), 1.45);
@@ -789,9 +791,9 @@ public class CalibrateTurretController extends LinearOpMode {
             }
         }
 
-        // Apply 6% safety backoff below highest proven-stable wN for match-day thermal/voltage margin
+        // Apply 10% safety backoff below highest proven-stable wN for 360-deg gear-runout & low-battery margin
         double finalWn = (bestStableWn > 0.0)
-                ? Range.clip(bestStableWn * 0.94, minCandidateWn, maxCandidateWn)
+                ? Range.clip(bestStableWn * 0.90, minCandidateWn, maxCandidateWn)
                 : curWn;
         p.omegaN = finalWn;
         p.dampingRatio = (bestStableWn > 0.0) ? bestStableZeta : curZeta;
@@ -1830,12 +1832,14 @@ public class CalibrateTurretController extends LinearOpMode {
             p.brakingHeadroomKappa = clamp(0.92 - 0.04 * worstSag, 0.82, 0.93);
 
             // Closed-loop bandwidth omegaN MUST strictly respect:
-            //   1. Nyquist delay phase-margin ceiling (0.28 / tauEff)
-            //   2. ESO time-scale separation (omegaO >= 2.4 * omegaN, with omegaO <= 0.62 / dt so
-            //      even p99 loop-jitter spikes stay well-damped)
-            //   3. Vibration noise & gear-backlash describing-function ceiling
-            double omegaOMaxDiscrete = 0.62 / Math.max(0.002, dynOff.meanDtSec);
-            double omegaNDelay = 0.28 / Math.max(0.004, dynOff.tauEffSec);
+            //   1. Nyquist delay phase-margin ceiling (0.26 / tauEff)
+            //   2. ESO time-scale separation (omegaO >= 2.4 * omegaN, with omegaO bounded by BOTH
+            //      meanDt and p99Dt jitter spikes so high-gain ESO never buzzes inside backlash)
+            //   3. Vibration noise & worst-case local gear-backlash (BL + 1x runout) ceiling
+            double meanDtSafe = Math.max(0.002, dynOff.meanDtSec);
+            double p99DtSafe = Math.max(meanDtSafe, dynOff.p99DtSec);
+            double omegaOMaxDiscrete = Math.min(0.58 / meanDtSafe, 0.84 / p99DtSafe);
+            double omegaNDelay = 0.27 / Math.max(0.004, dynOff.tauEffSec);
             double omegaNEsoBound = omegaOMaxDiscrete / 2.4;
 
             double omegaNNoise = 60.0;
@@ -1843,8 +1847,9 @@ public class CalibrateTurretController extends LinearOpMode {
                 double sigmaRad = fw.stationaryPosRmsDeg * DEG_TO_RAD;
                 omegaNNoise = Math.sqrt(0.35 / Math.max(1e-7, p.kAVoltsPerRadS2 * sigmaRad));
             }
-            double omegaNBacklash = (qs.backlashDeg > 0.5)
-                    ? (34.0 / Math.sqrt(Math.max(1.0, qs.backlashDeg)))
+            double worstLocalBl = qs.backlashDeg + qs.encoderRunout1xDeg;
+            double omegaNBacklash = (worstLocalBl > 0.5)
+                    ? (32.0 / Math.sqrt(Math.max(1.0, worstLocalBl)))
                     : 50.0;
 
             double omegaNBound = Math.min(Math.min(omegaNDelay, omegaNEsoBound),
