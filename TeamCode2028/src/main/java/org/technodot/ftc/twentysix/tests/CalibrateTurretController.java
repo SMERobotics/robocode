@@ -740,13 +740,13 @@ public class CalibrateTurretController extends LinearOpMode {
             probeCtrl.reset();
             DeviceEncoder.read();
 
-            // Bidirectional +/-45 deg stability & speed probe (1.25 s each so probes finish settling)
+            // Bidirectional +/-45 deg stability & speed probe (1.45 s each so any breakaway nudge finishes before hold window)
             StepVerifyMetric mCw = executeClosedLoopVerifyStep(
                     probeCtrl, 45.0,
-                    String.format(Locale.US, "AutoTune[%d] wN=%.1f z=%.2f (+45)", iter + 1, curWn, curZeta), 1.25);
+                    String.format(Locale.US, "AutoTune[%d] wN=%.1f z=%.2f (+45)", iter + 1, curWn, curZeta), 1.45);
             StepVerifyMetric mCcw = executeClosedLoopVerifyStep(
                     probeCtrl, 0.0,
-                    String.format(Locale.US, "AutoTune[%d] wN=%.1f z=%.2f (0)", iter + 1, curWn, curZeta), 1.25);
+                    String.format(Locale.US, "AutoTune[%d] wN=%.1f z=%.2f (0)", iter + 1, curWn, curZeta), 1.45);
 
             double probeOs = Math.max(mCw.overshootDeg, mCcw.overshootDeg);
             double probeStd = Math.max(mCw.holdStdDeg, mCcw.holdStdDeg);
@@ -1069,8 +1069,9 @@ public class CalibrateTurretController extends LinearOpMode {
             telemetry.addLine("=== PHYSICAL & FLYWHEEL DIAGNOSTICS ===");
             telemetry.addData("Backlash / Runout", "BL=%.3f deg | 1x=%.3f | 2x=%.3f deg",
                     res.qs.backlashDeg, res.qs.encoderRunout1xDeg, res.qs.encoderRunout2xDeg);
-            telemetry.addData("Timing", "dt=%.2f ms (p99=%.2f) | tauEff=%.2f ms",
-                    res.dynOff.meanDtSec * 1000.0, res.dynOff.p99DtSec * 1000.0, res.dynOff.tauEffSec * 1000.0);
+            telemetry.addData("Timing", "dt=%.2f ms (p99=%.2f) | td=%.1fms | tauEff=%.2f ms",
+                    res.dynOff.meanDtSec * 1000.0, res.dynOff.p99DtSec * 1000.0,
+                    p.transportDelaySec * 1000.0, res.dynOff.tauEffSec * 1000.0);
             telemetry.addData("Plugging Sag", "minV=%.2f V (sag=%.2f V, Rbatt=%.3f ohm)",
                     res.dynOff.minPluggingVoltage, res.dynOff.pluggingSagVolts, res.dynOff.inferredBatteryResistanceOhms);
             if (res.fw.enabled) {
@@ -1525,14 +1526,15 @@ public class CalibrateTurretController extends LinearOpMode {
 
             double meanDt = dts.isEmpty() ? 0.005 : mean(dts);
             double p99Dt = dts.isEmpty() ? 0.010 : percentile(dts, 0.99);
-            // Physical FTC Control Hub + OctoQuad pipeline always incurs at least ~0.55*meanDt of
-            // I2C/Lynx/electrical latency even when discrete sampling under-estimates onset delay.
-            double minPhysicalTransport = clamp(0.55 * meanDt, 0.0025, 0.007);
+            // Measure true actuator command-to-motion transport delay (~1.8-2.5 ms on Control Hub)
+            // separately from conservative effective Nyquist phase lag tauEff (which includes ZOH
+            // half-step lag 0.5*dt + p99 jitter margin for bounding omegaN).
             double rawTransportDelay = onsetDelays.isEmpty()
-                    ? minPhysicalTransport
-                    : clamp(median(onsetDelays), minPhysicalTransport, 0.015);
+                    ? 0.0020
+                    : clamp(median(onsetDelays), 0.0018, 0.0080);
             double jitterMargin = 0.25 * Math.max(0.0, p99Dt - meanDt);
-            double tauEff = clamp(rawTransportDelay + 0.5 * meanDt + jitterMargin, 0.005, 0.030);
+            double tauEff = clamp(Math.max(rawTransportDelay, 0.45 * meanDt) + 0.5 * meanDt + jitterMargin,
+                    0.005, 0.030);
 
             // 2. Build integral-form regression rows across all constant-sign active windows
             //    int(V - V_wire) dt = kA*dv + kV+*dTheta+ + kV-*dTheta- + kS+*dt+ + kS-*dt-
@@ -1808,8 +1810,9 @@ public class CalibrateTurretController extends LinearOpMode {
             p.armatureResistanceOhms = NOMINAL_ARMATURE_OHM;
             p.dcmLowDutyBoostVolts = dynOff.dcmLowDutyBoostVolts;
             p.nominalVoltage = clamp(restVoltage, 11.0, 13.5);
-            // Include ZOH half-step phase lag in Smith lead so braking fires cleanly on time
-            p.transportDelaySec = clamp(0.80 * dynOff.tauEffSec, 0.003, 0.015);
+            // Use true measured actuator pipeline delay (ZOH ESO already accounts for 0.5*dt ZOH lag;
+            // inflating transportDelaySec to tauEff double-counts u_{k-1} in the Smith predictor!).
+            p.transportDelaySec = clamp(dynOff.transportDelaySec, 0.0015, 0.0060);
 
             // Plugging current cap based on worst observed battery voltage sag
             double worstSag = fw.enabled ? Math.max(dynOff.pluggingSagVolts, fw.combinedSagVolts) : dynOff.pluggingSagVolts;

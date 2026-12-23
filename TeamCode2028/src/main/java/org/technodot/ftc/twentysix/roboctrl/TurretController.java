@@ -182,6 +182,8 @@ public class TurretController {
     // Operating mode & diagnostics
     private boolean holdLocked = false;
     private int holdDwellCount = 0;
+    private double stuckDwellSec = 0.0;
+    private int breakawayCrossings = 0;
     private double prevErrSignRad = 0.0;
     private double prevFrictionFfVolts = 0.0;
     private Mode mode = Mode.UNINITIALIZED;
@@ -204,6 +206,8 @@ public class TurretController {
         if (Math.abs(shortestAngleDiffDeg(wrapped, wrappedTargetDeg)) > 1e-4) {
             holdLocked = false;
             holdDwellCount = 0;
+            stuckDwellSec = 0.0;
+            breakawayCrossings = 0;
         }
         wrappedTargetDeg = wrapped;
     }
@@ -233,6 +237,8 @@ public class TurretController {
         hasResolvedTarget = false;
         holdLocked = false;
         holdDwellCount = 0;
+        stuckDwellSec = 0.0;
+        breakawayCrossings = 0;
         prevErrSignRad = 0.0;
         prevFrictionFfVolts = 0.0;
         mode = Mode.UNINITIALIZED;
@@ -303,7 +309,7 @@ public class TurretController {
         }
 
         double measPosRad = measPosDeg * DEG_TO_RAD;
-        // Model-independent measured velocity (immune to observer/distLeak bias)
+        // Model-independent measured load velocity (immune to observer/distLeak bias)
         if (!measVelInitialized) {
             prevMeasPosRad = measPosRad;
             filteredMeasVelRadS = (encoderHealthy ? quadVelHwDegPerSec : motorVelDegPerSec) * DEG_TO_RAD;
@@ -313,6 +319,24 @@ public class TurretController {
             prevMeasPosRad = measPosRad;
             double measVelAlpha = clamp(1.0 - Math.exp(-dt / 0.016), 0.15, 0.85);
             filteredMeasVelRadS += measVelAlpha * (rawMeasVelRadS - filteredMeasVelRadS);
+        }
+
+        // Low-lag collocated motor velocity from finite-differenced motorPosDeg (avoids Lynx
+        // hardware getVelocity() ~15 ms window lag & ~12 deg/s LSB quantization during fine hold)
+        double motorPosRad = motorPosDeg * DEG_TO_RAD;
+        if (motorEncAvailable) {
+            if (!motorVelInitialized) {
+                prevMotorPosRad = motorPosRad;
+                filteredMotorVelRadS = motorVelDegPerSec * DEG_TO_RAD;
+                motorVelInitialized = true;
+            } else {
+                double rawMotorVelRadS = (motorPosRad - prevMotorPosRad) / dt;
+                prevMotorPosRad = motorPosRad;
+                double velAlpha = clamp(1.0 - Math.exp(-Math.max(40.0, 1.5 * params.omegaO) * dt), 0.1, 0.85);
+                filteredMotorVelRadS += velAlpha * (rawMotorVelRadS - filteredMotorVelRadS);
+            }
+        } else {
+            filteredMotorVelRadS = 0.0;
         }
 
         double fwKRadS = Math.abs(flywheelVelRadPerSec) * 1e-3;
@@ -373,34 +397,21 @@ public class TurretController {
             }
         }
 
-        // Low-lag collocated motor velocity from finite-differenced motorPosDeg (avoids Lynx
-        // hardware getVelocity() ~15 ms window lag & ~12 deg/s LSB quantization during fine hold)
-        double motorPosRad = motorPosDeg * DEG_TO_RAD;
-        if (motorEncAvailable) {
-            if (!motorVelInitialized) {
-                prevMotorPosRad = motorPosRad;
-                filteredMotorVelRadS = motorVelDegPerSec * DEG_TO_RAD;
-                motorVelInitialized = true;
-            } else {
-                double rawMotorVelRadS = (motorPosRad - prevMotorPosRad) / dt;
-                prevMotorPosRad = motorPosRad;
-                double velAlpha = clamp(1.0 - Math.exp(-Math.max(40.0, 1.5 * params.omegaO) * dt), 0.1, 0.85);
-                filteredMotorVelRadS += velAlpha * (rawMotorVelRadS - filteredMotorVelRadS);
-            }
-        } else {
-            filteredMotorVelRadS = 0.0;
-        }
-
-        double blend = (motorEncAvailable && !usingMotorFallback)
-                ? clamp(params.collocatedBlend, 0.0, 0.45)
-                : 0.0;
-        double fusedVelRadS = (1.0 - blend) * leadVelRadS + blend * filteredMotorVelRadS;
-        lastFusedVelDegPerSec = fusedVelRadS * RAD_TO_DEG;
-
         // --- 4. Minimum-time multi-turn target selection inside [minSoftLimitDeg, maxSoftLimitDeg] ---
         resolvedTargetDeg = selectOptimalBranchDeg(leadThetaRad, leadVelRadS, vBus, fwKRadS);
         double errorRad = resolvedTargetDeg * DEG_TO_RAD - leadThetaRad;
         lastErrorDeg = (resolvedTargetDeg * DEG_TO_RAD - thetaHatRad) * RAD_TO_DEG;
+
+        // Dual-encoder velocity fusion: boost passive collocated motor damping inside fine hold
+        // (< 4 deg) so motor-side reversals across empty gear backlash glide instead of slapping.
+        double blend = 0.0;
+        if (motorEncAvailable && !usingMotorFallback) {
+            double baseBlend = clamp(params.collocatedBlend, 0.0, 0.45);
+            double fineWeight = clamp(1.0 - Math.abs(lastErrorDeg) / 4.0, 0.0, 1.0);
+            blend = baseBlend + fineWeight * Math.max(0.0, 0.28 - baseBlend);
+        }
+        double fusedVelRadS = (1.0 - blend) * leadVelRadS + blend * filteredMotorVelRadS;
+        lastFusedVelDegPerSec = fusedVelRadS * RAD_TO_DEG;
 
         // --- 5. Direction-aware plant parameters & Damped-PTOS + Exact Manifold Feedforward ---
         boolean approachCw = errorRad >= 0.0;
@@ -638,9 +649,9 @@ public class TurretController {
         double distLeak = 1.0;
         if (Math.abs(filteredMeasVelRadS) > 0.45) {
             distLeak = Math.exp(-dt / 0.08);
-        } else if (Math.abs(filteredMeasVelRadS) > 0.08
-                && Math.abs(vDistPre) <= stictionBandV
-                && (vDistPre * filteredMeasVelRadS) > 0.0) {
+        } else if (Math.abs(vDistPre) <= stictionBandV
+                && ((Math.abs(filteredMeasVelRadS) > 0.08 && (vDistPre * filteredMeasVelRadS) > 0.0)
+                || (Math.abs(filteredMotorVelRadS) > 0.14 && (vDistPre * filteredMotorVelRadS) > 0.0))) {
             distLeak = Math.exp(-dt / 0.030);
         }
         double distPred = distAccelHatRadS2 * distLeak;
@@ -677,29 +688,44 @@ public class TurretController {
         // Clear residual static-band breakaway charge on true target zero-crossing (outside 0.04 deg
         // vibration band) so kinetic friction + back-EMF stop the turret dead on target.
         double absErrDeg = Math.abs(errRad) * RAD_TO_DEG;
+        if (absErrDeg > 2.5) {
+            breakawayCrossings = 0;
+        }
         if (absErrDeg > 0.04) {
-            if (prevErrSignRad * errRad < 0.0 && Math.abs(vDistCur) <= stictionBandV) {
-                distAccelHatRadS2 *= 0.15;
-                vDistCur = kA * distAccelHatRadS2;
+            if (prevErrSignRad * errRad < 0.0) {
+                if (absErrDeg < 1.5) {
+                    breakawayCrossings++;
+                }
+                if (Math.abs(vDistCur) <= stictionBandV) {
+                    distAccelHatRadS2 *= 0.15;
+                    vDistCur = kA * distAccelHatRadS2;
+                }
             }
             prevErrSignRad = errRad;
         }
 
-        // Gentle, self-capping static-friction breakaway climb ONLY when strictly stuck at rest
-        // near target (|v_load| < 2 deg/s, |v_motor| < 3.5 deg/s, 0.10 deg < |e| < 3.0 deg).
-        // Capped strictly at 1.08 * kS_static so it nudges past Coulomb stiction without slamming,
-        // and immediately hands off & decays via the Stribeck release above upon motion onset.
-        if (!holdLocked
+        // Gentle, provably finite-terminating static-friction breakaway climb ONLY after >= 50 ms
+        // of verified stillness on BOTH encoders. After a target crossing, widens deadband to 0.20 deg
+        // and disables after 2 crossings so stick-slip limit cycles are mathematically impossible.
+        double breakawayDeadbandDeg = (breakawayCrossings == 0) ? 0.12 : 0.20;
+        boolean physicallyStuck = !holdLocked
+                && breakawayCrossings < 2
                 && Math.abs(filteredMeasVelRadS) < 0.04
                 && Math.abs(filteredMotorVelRadS) < 0.06
-                && absErrDeg > 0.12
-                && absErrDeg < 3.0) {
+                && absErrDeg > breakawayDeadbandDeg
+                && absErrDeg < 3.0;
+        if (physicallyStuck) {
+            stuckDwellSec += dt;
+        } else {
+            stuckDwellSec = 0.0;
+        }
+        if (stuckDwellSec >= 0.05) {
             double kSStatDir = (errRad >= 0.0 ? params.kSStaticCwVolts : params.kSStaticCcwVolts)
                     + params.flywheelDeltaKsPerKRadS * fwKRadS;
-            double capV = Math.copySign(1.20 * kSStatDir, errRad);
+            double capV = Math.copySign(1.25 * kSStatDir, errRad);
             boolean belowCap = (errRad >= 0.0) ? (vDistCur < capV) : (vDistCur > capV);
             if (belowCap) {
-                double rateVPerS = clamp(0.55 + 1.0 * absErrDeg, 0.0, 1.05);
+                double rateVPerS = clamp(0.85 + 1.2 * absErrDeg, 0.0, 1.35);
                 double stepV = Math.copySign(rateVPerS * dt, errRad);
                 double nextV = (errRad >= 0.0) ? Math.min(capV, vDistCur + stepV) : Math.max(capV, vDistCur + stepV);
                 distAccelHatRadS2 = nextV / kA;
