@@ -60,7 +60,7 @@ public class CalibrateExtakeController extends LinearOpMode {
     // Pre-start configurable options
     private boolean runInteractiveBallStage = false;
     private boolean runTurretCouplingStage = false;
-    private int verifyTargetTicksPerSec = 1600;
+    private int verifyTargetTicksPerSec = 1400;
     private double maxBrakeCurrentAmps = 12.0;
     private boolean quickWarmup = false;
 
