@@ -11,7 +11,7 @@ public class Configuration {
     public static double INTAKE_TRANSFER_POSITION_OPEN = 0.35;
     public static double INTAKE_TRANSFER_POSITION_CLOSED = 0.47;
 
-    public static double INTAKE_FLOWER_POSITION_UP = 0.27;
+    public static double INTAKE_FLOWER_POSITION_UP = 0.28;
     public static double INTAKE_FLOWER_POSITION_DOWN = 0.0;
 
     // =========================================================================
