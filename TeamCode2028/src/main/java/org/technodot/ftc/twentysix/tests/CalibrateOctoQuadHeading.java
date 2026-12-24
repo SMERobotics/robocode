@@ -38,9 +38,8 @@ import java.util.Locale;
  *   <li>Handles Pinpoint V2 with odometry pods unplugged ({@code FAULT_NO_PODS_DETECTED} /
  *       {@code FAULT_X/Y_POD_NOT_DETECTED}) while strictly rejecting {@code CALIBRATING},
  *       {@code NOT_READY}, {@code FAULT_IMU_RUNAWAY}, {@code FAULT_BAD_READ}, NaN, or invalid loop time.</li>
- *   <li>Uses Pinpoint V2 FW v3+ hardware CRC8 + 6-register flex bulk read ({@code DEVICE_STATUS},
- *       {@code LOOP_TIME}, {@code H_ORIENTATION}, {@code H_VELOCITY}, {@code PITCH}, {@code ROLL})
- *       and OctoQuad PROFIBUS CRC16 with wrap-gap integrity guarding.</li>
+ *   <li>Uses Pinpoint V2 FW v3+ hardware CRC8 bulk reads plus {@code PITCH}/{@code ROLL} tilt
+ *       telemetry, and OctoQuad PROFIBUS CRC16 with wrap-gap integrity guarding.</li>
  * </ul>
  *
  * <p>Metrology &amp; statistical optimality:
@@ -149,8 +148,8 @@ public class CalibrateOctoQuadHeading extends LinearOpMode {
     // Throttled telemetry & voltage caching so I2C spin polling runs at max rate
     private static final long TELEMETRY_PERIOD_NS = 50_000_000L;  // 20 Hz
     private static final long VOLTAGE_CACHE_NS = 25_000_000L;     // 40 Hz
-    private static final int MIN_PINPOINT_LOOP_US = 200;
-    private static final int MAX_PINPOINT_LOOP_US = 5000;
+    private static final int MIN_PINPOINT_LOOP_US = 50;
+    private static final int MAX_PINPOINT_LOOP_US = 20000;
 
     // Pre-start configurable options (adjusted on gamepad1 during INIT)
     private PrecisionPreset preset = PrecisionPreset.STANDARD;
@@ -249,7 +248,7 @@ public class CalibrateOctoQuadHeading extends LinearOpMode {
         } catch (CalibrationAbortException abort) {
             stopAllMotors();
             RobotLog.ee(TAG, "CALIBRATION ABORTED: %s", abort.getMessage());
-            while (opModeIsActive()) {
+            while (!isStopRequested()) {
                 telemetry.addData("CALIBRATION ABORTED", abort.getMessage());
                 telemetry.addLine("OctoQuad flash was NOT modified.");
                 telemetry.addLine("Press STOP to exit.");
@@ -301,23 +300,17 @@ public class CalibrateOctoQuadHeading extends LinearOpMode {
         // --- Pinpoint V2 Initialization ---
         pinpoint = hardwareMap.get(GoBildaPinpointDriver.class, PINPOINT_NAME);
         pinpointDeviceId = pinpoint.getDeviceID();
-        if (pinpointDeviceId != 1) {
+        if (!PinpointStatusPolicy.isValidDeviceId(pinpointDeviceId)) {
             throw new CalibrationAbortException(String.format(Locale.US,
-                    "Pinpoint did not respond with deviceID=1 (got %d). Check I2C wiring/name '%s'.",
+                    "Pinpoint did not respond with valid deviceID (expected 2 or 1, got %d). Check I2C wiring/name '%s'.",
                     pinpointDeviceId, PINPOINT_NAME));
         }
 
         pinpointFwVersion = pinpoint.getDeviceVersion();
         if (pinpointFwVersion >= 3) {
+            // Use Pinpoint's default bulk-read scope + hardware CRC8 (matches CalibrateOdometryOffsets;
+            // avoids any firmware SET_BULK_READ reset mismatch across resetPosAndIMU()).
             pinpoint.setErrorDetectionType(GoBildaPinpointDriver.ErrorDetectionType.CRC);
-            pinpoint.setBulkReadScope(
-                    GoBildaPinpointDriver.Register.DEVICE_STATUS,
-                    GoBildaPinpointDriver.Register.LOOP_TIME,
-                    GoBildaPinpointDriver.Register.H_ORIENTATION,
-                    GoBildaPinpointDriver.Register.H_VELOCITY,
-                    GoBildaPinpointDriver.Register.PITCH,
-                    GoBildaPinpointDriver.Register.ROLL
-            );
             pinpointCrcEnabled = true;
             pinpointSupportsTilt = true;
         } else {
@@ -807,9 +800,6 @@ public class CalibrateOctoQuadHeading extends LinearOpMode {
             double currentHeading = pinpoint.getHeading(UnnormalizedAngleUnit.RADIANS);
             double omegaPpSigned = pinpoint.getHeadingVelocity(UnnormalizedAngleUnit.RADIANS);
             peakOmegaPp = Math.max(peakOmegaPp, Math.abs(omegaPpSigned));
-            if (pinpointSupportsTilt) {
-                dynTilt.add(pinpoint.getPitch(AngleUnit.RADIANS), pinpoint.getRoll(AngleUnit.RADIANS));
-            }
 
             double omegaMeasDir = dir * omegaPpSigned;
             double remainingRad = dir * (targetHeadingRad - currentHeading);
@@ -856,6 +846,10 @@ public class CalibrateOctoQuadHeading extends LinearOpMode {
             long nowNs = System.nanoTime();
             if (nowNs - lastTelemetryNs >= TELEMETRY_PERIOD_NS) {
                 lastTelemetryNs = nowNs;
+                // Sample Pinpoint V2 pitch/roll at 20 Hz (individual I2C registers outside default bulk scope)
+                if (pinpointSupportsTilt) {
+                    dynTilt.add(pinpoint.getPitch(AngleUnit.RADIANS), pinpoint.getRoll(AngleUnit.RADIANS));
+                }
                 double liveRatio = Math.abs(unwrapper.getUnwrappedRad() - start.oqHeadingRad) > 0.5
                         ? (currentHeading - start.ppHeadingRad) / (unwrapper.getUnwrappedRad() - start.oqHeadingRad)
                         : Double.NaN;
@@ -1262,6 +1256,11 @@ public class CalibrateOctoQuadHeading extends LinearOpMode {
      */
     static final class PinpointStatusPolicy {
         private PinpointStatusPolicy() {
+        }
+
+        static boolean isValidDeviceId(int deviceId) {
+            // Pinpoint hardware returns deviceID == 2 (older SDK Javadocs listed 1)
+            return deviceId == 2 || deviceId == 1;
         }
 
         static boolean isImuUsable(GoBildaPinpointDriver.DeviceStatus status) {
