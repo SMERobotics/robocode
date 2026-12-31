@@ -77,6 +77,12 @@ public class TurretController {
         public double collocatedBlend = 0.25;
         public double stictionSmoothVelRadS = 0.42;
 
+        // Composite Sampled-Data Time-Optimal Control (SD-TOC) for light/sampled-data plants (alpha >= lambdaA)
+        public boolean enableSdToc = true;
+        public double sdTocBrakingBeta = 0.55;
+        public double sdTocSoftLandingVelRadS = 2.8;
+        public double measuredBacklashDeg = 0.69;
+
         // Passive BRAKE lock hysteresis (unlock < 0.15 deg guarantees tight steady-state accuracy)
         public double holdLockErrorDeg = 0.08;
         public double holdUnlockErrorDeg = 0.14;
@@ -119,6 +125,10 @@ public class TurretController {
             p.omegaO = this.omegaO;
             p.collocatedBlend = this.collocatedBlend;
             p.stictionSmoothVelRadS = this.stictionSmoothVelRadS;
+            p.enableSdToc = this.enableSdToc;
+            p.sdTocBrakingBeta = this.sdTocBrakingBeta;
+            p.sdTocSoftLandingVelRadS = this.sdTocSoftLandingVelRadS;
+            p.measuredBacklashDeg = this.measuredBacklashDeg;
             p.holdLockErrorDeg = this.holdLockErrorDeg;
             p.holdUnlockErrorDeg = this.holdUnlockErrorDeg;
             p.holdLockVelDegPerSec = this.holdLockVelDegPerSec;
@@ -186,6 +196,10 @@ public class TurretController {
     private int breakawayCrossings = 0;
     private double prevErrSignRad = 0.0;
     private double prevFrictionFfVolts = 0.0;
+    private boolean sdTocInTerminalHold = false;
+    private boolean sdTocWasAccelerating = true;
+    private boolean dtEmaInitialized = false;
+    private double dtEmaSec = 0.0088;
     private Mode mode = Mode.UNINITIALIZED;
     private double lastErrorDeg = 0.0;
     private double lastCommandedVoltage = 0.0;
@@ -208,6 +222,8 @@ public class TurretController {
             holdDwellCount = 0;
             stuckDwellSec = 0.0;
             breakawayCrossings = 0;
+            sdTocInTerminalHold = false;
+            sdTocWasAccelerating = true;
         }
         wrappedTargetDeg = wrapped;
     }
@@ -241,6 +257,10 @@ public class TurretController {
         breakawayCrossings = 0;
         prevErrSignRad = 0.0;
         prevFrictionFfVolts = 0.0;
+        sdTocInTerminalHold = false;
+        sdTocWasAccelerating = true;
+        dtEmaInitialized = false;
+        dtEmaSec = 0.0088;
         mode = Mode.UNINITIALIZED;
         lastErrorDeg = 0.0;
         lastCommandedVoltage = 0.0;
@@ -274,6 +294,12 @@ public class TurretController {
     ) {
         double vBus = sanitizeBusVoltage(busVoltage);
         double dt = clamp(dtSec, MIN_DT_SEC, MAX_DT_SEC);
+        if (!dtEmaInitialized) {
+            dtEmaSec = clamp(dt, 0.002, 0.025);
+            dtEmaInitialized = true;
+        } else {
+            dtEmaSec += 0.08 * (clamp(dt, 0.002, 0.025) - dtEmaSec);
+        }
 
         // --- 1. Sensor selection, backlash residual & dual-encoder failover ---
         double measPosDeg;
@@ -445,7 +471,20 @@ public class TurretController {
         double vL = computeHandoverVelocity(lambdaA, alphaDir, vBrakeOffset, vKnee, aCap);
         double omegaFreeEst = Math.max(1.0, (vMax - kSDir) / Math.max(1e-4, kVDir));
 
-        if (Double.isFinite(vL) && vL > 0.0 && vL < 1.25 * omegaFreeEst) {
+        // Known nonlinear torque feedforward + ESO disturbance cancellation.
+        // Plant convention: kA*vDot + kV*v + V_known + V_d = V_cmd, so +vDistHat cancels V_d.
+        // Passivity guard: ensure friction-FF slope kS / vStict never exceeds 60% of total
+        // positive velocity damping (kV + kD), preventing Van der Pol limit cycles inside backlash.
+        double kSVel = (leadVelRadS >= 0.0 ? params.kSKineticCwVolts : params.kSKineticCcwVolts)
+                + params.flywheelDeltaKsPerKRadS * fwKRadS;
+        double vFrictionFf = passiveFrictionVolts(leadVelRadS, kSVel, kVDir + kD);
+        double vWireFf = wireTorqueVolts(leadThetaRad);
+        double vDistHat = kA * distAccelHatRadS2;
+
+        double vRaw;
+        boolean ptosValid = Double.isFinite(vL) && vL > 0.0 && vL < 1.25 * omegaFreeEst;
+        if (ptosValid) {
+            sdTocInTerminalHold = true;
             double eL = vL / lambdaA;
             double dL = brakingDistanceMag(vL, alphaDir, vBrakeOffset, vKnee, aCap);
             double eShift = Math.max(0.0, eL - dL);
@@ -466,24 +505,55 @@ public class TurretController {
                     vFfManifold = signE * (kVDir * vCurveMag - vIKappa - kSDir);
                 }
             }
+            vRaw = kD * (fPtosRadS - fusedVelRadS) + vFfManifold + vFrictionFf + vWireFf + vDistHat;
+        } else if (params.enableSdToc) {
+            // Composite Sampled-Data Time-Optimal Control (SD-TOC) for light/sampled-data plants
+            // where alpha >= lambdaA (so C^1 PTOS tangency is unreachable):
+            //   - Active plugging with jitter headroom beta down to vSoft, then passive 0V back-EMF
+            //     absorbing cushion into the proven-stable omegaN terminal linear+ESO hold.
+            double absELeadDeg = Math.abs(errorRad) * RAD_TO_DEG;
+            double absVLeadDeg = Math.abs(leadVelRadS) * RAD_TO_DEG;
+            if (!sdTocInTerminalHold) {
+                if ((absELeadDeg < 0.20 && absVLeadDeg < 15.0)
+                        || (absELeadDeg < 1.0 && absVLeadDeg < 3.5)
+                        || (absELeadDeg < 2.2 && absVLeadDeg < 1.0)) {
+                    sdTocInTerminalHold = true;
+                }
+            } else if (absELeadDeg > 3.5) {
+                sdTocInTerminalHold = false;
+                sdTocWasAccelerating = true;
+            }
+
+            if (sdTocInTerminalHold) {
+                inLinearRegion = true;
+                fPtosRadS = lambdaA * errorRad;
+                vFfManifold = -kA * lambdaA * (lambdaA - alphaDir) * errorRad;
+                vRaw = kD * (fPtosRadS - fusedVelRadS) + vFfManifold + vFrictionFf + vWireFf + vDistHat;
+            } else {
+                inLinearRegion = false;
+                // Mild collocated motor velocity fusion (15%) rejects backlash-decoupling velocity lag
+                double vBrakeEst = (motorEncAvailable && !usingMotorFallback)
+                        ? (0.85 * leadVelRadS + 0.15 * filteredMotorVelRadS)
+                        : leadVelRadS;
+                double dtPlan = clamp(dtEmaSec, 0.002, 0.025);
+                vRaw = computeCompositeSdTocVoltage(
+                        errorRad, vBrakeEst, vWireFf + vDistHat,
+                        dtPlan, 1.30 * dtPlan, vMax, vICap,
+                        kA, fwKRadS, sdTocWasAccelerating
+                );
+                double moveSign = (errorRad >= 0.0) ? 1.0 : -1.0;
+                if (vRaw * moveSign < 0.5 * vMax) {
+                    sdTocWasAccelerating = false;
+                }
+            }
         } else {
-            // Ultra-light-turret / low-bandwidth fallback: pure critically damped linear law (naturally saturates in slew)
+            // Pure damped linear law fallback (when SD-TOC is explicitly disabled)
+            sdTocInTerminalHold = true;
             inLinearRegion = true;
             fPtosRadS = lambdaA * errorRad;
             vFfManifold = -kA * lambdaA * (lambdaA - alphaDir) * errorRad;
+            vRaw = kD * (fPtosRadS - fusedVelRadS) + vFfManifold + vFrictionFf + vWireFf + vDistHat;
         }
-
-        // Known nonlinear torque feedforward + ESO disturbance cancellation.
-        // Plant convention: kA*vDot + kV*v + V_known + V_d = V_cmd, so +vDistHat cancels V_d.
-        // Passivity guard: ensure friction-FF slope kS / vStict never exceeds 45% of total
-        // positive velocity damping (kV + kD), preventing Van der Pol limit cycles inside backlash.
-        double kSVel = (leadVelRadS >= 0.0 ? params.kSKineticCwVolts : params.kSKineticCcwVolts)
-                + params.flywheelDeltaKsPerKRadS * fwKRadS;
-        double vFrictionFf = passiveFrictionVolts(leadVelRadS, kSVel, kVDir + kD);
-        double vWireFf = wireTorqueVolts(leadThetaRad);
-        double vDistHat = kA * distAccelHatRadS2;
-
-        double vRaw = kD * (fPtosRadS - fusedVelRadS) + vFfManifold + vFrictionFf + vWireFf + vDistHat;
 
         // Enforce plugging/armature current cap: |V - kV * v| <= V_I
         double vCurrentLimited = vRaw;
@@ -704,11 +774,13 @@ public class TurretController {
             prevErrSignRad = errRad;
         }
 
-        // Gentle, provably finite-terminating static-friction breakaway climb ONLY after >= 50 ms
-        // of verified stillness on BOTH encoders. After a target crossing, widens deadband to 0.20 deg
-        // and disables after 2 crossings so stick-slip limit cycles are mathematically impossible.
+        // Gentle, provably finite-terminating static-friction breakaway climb ONLY after >= 35 ms
+        // of verified stillness on BOTH encoders inside terminal hold. First nudge preloads safely
+        // to 0.72 * kS_kin (strictly below kS_stat) to skip dead ramp time; after a crossing widens
+        // deadband to 0.20 deg and disables after 2 crossings (zero stick-slip limit cycles).
         double breakawayDeadbandDeg = (breakawayCrossings == 0) ? 0.12 : 0.20;
         boolean physicallyStuck = !holdLocked
+                && sdTocInTerminalHold
                 && breakawayCrossings < 2
                 && Math.abs(filteredMeasVelRadS) < 0.04
                 && Math.abs(filteredMotorVelRadS) < 0.06
@@ -719,15 +791,24 @@ public class TurretController {
         } else {
             stuckDwellSec = 0.0;
         }
-        if (stuckDwellSec >= 0.05) {
+        if (stuckDwellSec >= 0.035) {
             double kSStatDir = (errRad >= 0.0 ? params.kSStaticCwVolts : params.kSStaticCcwVolts)
+                    + params.flywheelDeltaKsPerKRadS * fwKRadS;
+            double kSKinDir = (errRad >= 0.0 ? params.kSKineticCwVolts : params.kSKineticCcwVolts)
                     + params.flywheelDeltaKsPerKRadS * fwKRadS;
             double capV = Math.copySign(1.25 * kSStatDir, errRad);
             boolean belowCap = (errRad >= 0.0) ? (vDistCur < capV) : (vDistCur > capV);
             if (belowCap) {
-                double rateVPerS = clamp(0.85 + 1.2 * absErrDeg, 0.0, 1.35);
+                double baseV = vDistCur;
+                if (breakawayCrossings == 0) {
+                    double preloadV = Math.copySign(0.72 * kSKinDir, errRad);
+                    if ((errRad >= 0.0 && baseV < preloadV) || (errRad < 0.0 && baseV > preloadV)) {
+                        baseV = preloadV;
+                    }
+                }
+                double rateVPerS = clamp(0.95 + 1.2 * absErrDeg, 0.0, 1.45);
                 double stepV = Math.copySign(rateVPerS * dt, errRad);
-                double nextV = (errRad >= 0.0) ? Math.min(capV, vDistCur + stepV) : Math.max(capV, vDistCur + stepV);
+                double nextV = (errRad >= 0.0) ? Math.min(capV, baseV + stepV) : Math.max(capV, baseV + stepV);
                 distAccelHatRadS2 = nextV / kA;
             }
         }
@@ -919,6 +1000,156 @@ public class TurretController {
         if (v1 <= v0) return 0.0;
         double ratio = (vFree - v0) / Math.max(1e-12, vFree - v1);
         return Math.log(ratio) / alpha;
+    }
+
+    /**
+     * Two-zone composite braking distance for Composite SD-TOC:
+     * <ul>
+     *   <li>Zone 1 ({@code 0 <= v <= vSoft}): passive zero-voltage back-EMF + conservative friction
+     *       landing cushion ({@code vB0 = 0.85 * kS / kV}), preventing reversal kick across backlash.</li>
+     *   <li>Zone 2 ({@code v > vSoft}): active reverse plugging with jitter headroom {@code beta}
+     *       ({@code beta * Vmax}, {@code beta * V_I}).</li>
+     * </ul>
+     */
+    static double compositeBrakingDistanceMag(
+            double v, double alpha, double vB0, double vSoft, double vB, double vKnee, double aCap
+    ) {
+        if (v <= 0.0) return 0.0;
+        if (v <= vSoft) {
+            return (v - vB0 * Math.log(1.0 + v / vB0)) / alpha;
+        }
+        double dSoftEnd = (vSoft - vB0 * Math.log(1.0 + vSoft / vB0)) / alpha;
+        return dSoftEnd + (brakingDistanceMag(v, alpha, vB, vKnee, aCap)
+                - brakingDistanceMag(vSoft, alpha, vB, vKnee, aCap));
+    }
+
+    /**
+     * Closed-Loop Receding-Horizon Composite SD-TOC solver (zero allocation, 12 bisection steps,
+     * &lt; 2 us/tick). Solves for the exact ZOH voltage {@code u*} over the full physical envelope
+     * {@code [uPhysMin, uPhysMax]} that lands {@code (theta_{k+1}, v_{k+1})} on the two-zone
+     * composite braking manifold {@code d_comp(v)}, with a jitter-guarded acceleration check and
+     * a finite-time absorbing passive stop floor near rest.
+     */
+    private double computeCompositeSdTocVoltage(
+            double errorRad, double velRadS, double externalLoadVolts,
+            double dtPlan, double dtSwitchGuard, double vMax, double vICap,
+            double kA, double fwKRadS, boolean wasAccelerating
+    ) {
+        double sgn = (Math.abs(velRadS) > 0.20) ? Math.signum(velRadS) : Math.signum(errorRad);
+        if (sgn == 0.0) sgn = 1.0;
+
+        double eS = sgn * errorRad;
+        double vS = sgn * velRadS;
+        double vExtS = sgn * externalLoadVolts;
+
+        // Direction-matched plant constants for the active motion sign
+        double kVDir = (sgn >= 0.0 ? params.kVCwVoltsPerRadS : params.kVCcwVoltsPerRadS)
+                + params.flywheelDeltaKvPerKRadS * fwKRadS;
+        double kSDir = (sgn >= 0.0 ? params.kSKineticCwVolts : params.kSKineticCcwVolts)
+                + params.flywheelDeltaKsPerKRadS * fwKRadS;
+        double alphaDir = kVDir / kA;
+
+        // Full physical voltage envelope available for closed-loop jitter & kA-mismatch recovery
+        double uPhysMin = Double.isFinite(vICap) ? Math.max(-vMax, kVDir * vS - vICap) : -vMax;
+        double uPhysMax = Double.isFinite(vICap) ? Math.min(+vMax, kVDir * vS + vICap) : +vMax;
+        if (uPhysMin > uPhysMax) {
+            double mid = 0.5 * (uPhysMin + uPhysMax);
+            uPhysMin = mid;
+            uPhysMax = mid;
+        }
+
+        double beta = clamp(params.sdTocBrakingBeta, 0.25, 0.85);
+        double vBrkNom = beta * vMax;
+        double vIBrkNom = Double.isFinite(vICap) ? beta * vICap : Double.POSITIVE_INFINITY;
+        double vB = (vBrkNom + kSDir) / Math.max(1e-4, kVDir);
+        double vK = computeKneeSpeed(vIBrkNom, vBrkNom, kVDir);
+        double aC = Double.isFinite(vIBrkNom) ? (vIBrkNom + kSDir) / kA : Double.POSITIVE_INFINITY;
+
+        // Zone 1 passive back-EMF + conservative 0.85*kS friction landing curve
+        double vB0 = Math.max(0.05, 0.85 * kSDir) / Math.max(1e-4, kVDir);
+        double vSoft = clamp(Math.min(params.sdTocSoftLandingVelRadS, 0.10 * alphaDir), 0.5, 4.0);
+
+        // Backlash-reversal coast margin ONLY while pinion is still loaded on the forward flank
+        double blDeg = clamp(params.measuredBacklashDeg, 0.0, 4.0);
+        double blMargin = wasAccelerating
+                ? (0.35 * blDeg * DEG_TO_RAD + 0.0018 * Math.max(0.0, vS))
+                : 0.0;
+        double eSw = eS - blMargin;
+
+        // 1. Jitter-guarded full-acceleration check (+100% power when strictly safe over dtSwitchGuard)
+        if (compositeManifoldMargin(eSw, vS, uPhysMax, vExtS, dtSwitchGuard,
+                kA, kSDir, alphaDir, vB0, vSoft, vB, vK, aC) >= 0.0) {
+            return sgn * uPhysMax;
+        }
+
+        // 2. Non-reversing ZOH braking floor: whenever approaching the target (eS > -0.11 deg, vS > 0),
+        //    cap negative braking voltage so v_{k+1} >= 0 even under 0.35 rad/s (20 deg/s) ESO lag.
+        //    For vS <= 0.35 rad/s this reduces to u >= 0.0 V (pure passive BRAKE: zero forward push,
+        //    zero reverse backlash kick); for higher speeds it still permits strong active braking
+        //    without coasting past the target.
+        double uSearchMin = uPhysMin;
+        if (eS > -0.002 && vS > 0.0) {
+            double vSafe = Math.max(0.0, vS - 0.35);
+            double ePlan = Math.exp(-alphaDir * dtPlan);
+            double q1Plan = computeQ1(dtPlan, alphaDir);
+            double vFricSafe = kSDir * Math.tanh(vSafe / 0.12);
+            double uNoRev = Math.min(0.0, vFricSafe - (kA * ePlan / Math.max(1e-9, q1Plan)) * vSafe);
+            uSearchMin = clamp(Math.max(uPhysMin, uNoRev), uPhysMin, uPhysMax);
+        }
+
+        // 3. Unified jitter-guarded ZOH root over [uSearchMin, uPhysMax]:
+        //    - If u = 0 still leaves margin > 0 over dtSwitchGuard, we are accelerating (u > 0):
+        //      solve over dtSwitchGuard (1.30*dt) + blMargin so p99 loop spikes NEVER over-accelerate.
+        //    - Otherwise we are braking (u <= 0): solve over dtPlan using full [uSearchMin, 0].
+        boolean acceleratingBand = compositeManifoldMargin(eSw, vS, 0.0, vExtS, dtSwitchGuard,
+                kA, kSDir, alphaDir, vB0, vSoft, vB, vK, aC) > 0.0;
+        double eTarget = acceleratingBand ? eSw : eS;
+        double hSolve = acceleratingBand ? dtSwitchGuard : dtPlan;
+        double lo = acceleratingBand ? Math.max(uSearchMin, 0.0) : uSearchMin;
+        double hi = acceleratingBand ? uPhysMax : Math.min(uPhysMax, 0.0);
+        if (lo > hi) {
+            double mid = 0.5 * (lo + hi);
+            return sgn * mid;
+        }
+
+        if (compositeManifoldMargin(eTarget, vS, lo, vExtS, hSolve,
+                kA, kSDir, alphaDir, vB0, vSoft, vB, vK, aC) <= 0.0) {
+            return sgn * lo;
+        }
+        if (compositeManifoldMargin(eTarget, vS, hi, vExtS, hSolve,
+                kA, kSDir, alphaDir, vB0, vSoft, vB, vK, aC) >= 0.0) {
+            return sgn * hi;
+        }
+
+        for (int i = 0; i < 12; i++) {
+            double mid = 0.5 * (lo + hi);
+            if (compositeManifoldMargin(eTarget, vS, mid, vExtS, hSolve,
+                    kA, kSDir, alphaDir, vB0, vSoft, vB, vK, aC) > 0.0) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        return sgn * 0.5 * (lo + hi);
+    }
+
+    private double compositeManifoldMargin(
+            double eS, double vS, double uS, double vExtS, double dt,
+            double kA, double kSDir, double alphaDir,
+            double vB0, double vSoft, double vB, double vK, double aC
+    ) {
+        double e = Math.exp(-alphaDir * dt);
+        double q1 = computeQ1(dt, alphaDir);
+        double q2 = computeQ2(dt, alphaDir);
+        double vFric = kSDir * Math.tanh(vS / 0.12);
+        double uAcc = (uS - vFric - vExtS) / kA;
+        double dTheta = q1 * vS + q2 * uAcc;
+        double vNext = e * vS + q1 * uAcc;
+        double eNext = eS - dTheta;
+        if (vNext <= 0.0) {
+            return eNext + compositeBrakingDistanceMag(-vNext, alphaDir, vB0, vSoft, vB, vK, aC);
+        }
+        return eNext - compositeBrakingDistanceMag(vNext, alphaDir, vB0, vSoft, vB, vK, aC);
     }
 
     /** Exact braking distance from speed {@code v >= 0} to 0 under back-EMF + optional current cap. */

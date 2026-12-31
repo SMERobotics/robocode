@@ -737,12 +737,15 @@ public class CalibrateTurretController extends LinearOpMode {
 
         double bestStableWn = -1.0;
         double bestStableZeta = p.dampingRatio;
+        double bestStableBeta = p.sdTocBrakingBeta;
         double curWn = Range.clip(p.omegaN, minCandidateWn, maxCandidateWn);
         double curZeta = Range.clip(p.dampingRatio, 1.0, 1.20);
+        double curBeta = Range.clip(p.sdTocBrakingBeta, 0.38, 0.65);
 
         for (int iter = 0; iter < 5 && opModeIsActive(); iter++) {
             p.omegaN = curWn;
             p.dampingRatio = curZeta;
+            p.sdTocBrakingBeta = curBeta;
             p.omegaO = Range.clip(2.4 * curWn, 36.0, omegaOMax);
 
             TurretController probeCtrl = new TurretController(p);
@@ -753,10 +756,10 @@ public class CalibrateTurretController extends LinearOpMode {
             // widest local backlash is tested directly; 1.45 s lets any breakaway nudge finish)
             StepVerifyMetric mCw = executeClosedLoopVerifyStep(
                     probeCtrl, 75.0,
-                    String.format(Locale.US, "AutoTune[%d] wN=%.1f z=%.2f (+75)", iter + 1, curWn, curZeta), 1.45);
+                    String.format(Locale.US, "AutoTune[%d] wN=%.1f z=%.2f b=%.2f (+75)", iter + 1, curWn, curZeta, curBeta), 1.45);
             StepVerifyMetric mCcw = executeClosedLoopVerifyStep(
                     probeCtrl, 0.0,
-                    String.format(Locale.US, "AutoTune[%d] wN=%.1f z=%.2f (0)", iter + 1, curWn, curZeta), 1.45);
+                    String.format(Locale.US, "AutoTune[%d] wN=%.1f z=%.2f b=%.2f (0)", iter + 1, curWn, curZeta, curBeta), 1.45);
 
             double probeOs = Math.max(mCw.overshootDeg, mCcw.overshootDeg);
             double probeStd = Math.max(mCw.holdStdDeg, mCcw.holdStdDeg);
@@ -764,21 +767,22 @@ public class CalibrateTurretController extends LinearOpMode {
 
             // Three-way classification:
             //   1. Real chatter/limit-cycle (probeStd > 0.14 deg) -> lower wN
-            //   2. Smooth single overshoot with zero chatter (probeStd <= 0.14 && probeOs > 0.40)
-            //      -> increase dampingRatio (adds active kD braking without crushing Kp!)
+            //   2. Smooth single overshoot with zero chatter (probeStd <= 0.14 && probeOs > 0.45)
+            //      -> increase SD-TOC braking headroom (lower beta) & dampingRatio without crushing Kp!
             //   3. Crisp & stable -> record best and step wN upward to find max stable speed
             boolean chattering = (probeStd > 0.14);
             boolean smoothOvershoot = (!chattering && probeOs > 0.45);
 
             RobotLog.ii(TAG, String.format(Locale.US,
-                    "Stage 4.5 iter %d: wN=%.1f z=%.2f wO=%.1f -> maxOS=%.2f, std=%.3f, rms=%.3f (%s)",
-                    iter + 1, curWn, curZeta, p.omegaO, probeOs, probeStd, probeRms,
+                    "Stage 4.5 iter %d: wN=%.1f z=%.2f b=%.2f wO=%.1f -> maxOS=%.2f, std=%.3f, rms=%.3f (%s)",
+                    iter + 1, curWn, curZeta, curBeta, p.omegaO, probeOs, probeStd, probeRms,
                     chattering ? "CHATTER" : (smoothOvershoot ? "OVERSHOOT" : "STABLE")));
 
             if (!chattering && !smoothOvershoot) {
                 if (curWn >= bestStableWn) {
                     bestStableWn = curWn;
                     bestStableZeta = curZeta;
+                    bestStableBeta = curBeta;
                 }
                 if (curWn >= maxCandidateWn - 0.5) {
                     break;
@@ -786,8 +790,11 @@ public class CalibrateTurretController extends LinearOpMode {
                 double nextWn = Math.min(maxCandidateWn, curWn * 1.15);
                 if (nextWn - curWn < 1.0) break;
                 curWn = nextWn;
-            } else if (smoothOvershoot && curZeta < 1.19) {
-                curZeta = Math.min(1.20, curZeta + 0.06);
+            } else if (smoothOvershoot && (curBeta > 0.41 || curZeta < 1.19)) {
+                if (p.enableSdToc && curBeta > 0.41) {
+                    curBeta = Math.max(0.40, curBeta - 0.06);
+                }
+                curZeta = Math.min(1.20, curZeta + 0.04);
             } else {
                 if (bestStableWn > 0.0) {
                     break; // Found upper stability edge
@@ -805,6 +812,7 @@ public class CalibrateTurretController extends LinearOpMode {
                 : curWn;
         p.omegaN = finalWn;
         p.dampingRatio = (bestStableWn > 0.0) ? bestStableZeta : curZeta;
+        p.sdTocBrakingBeta = (bestStableWn > 0.0) ? bestStableBeta : curBeta;
         p.omegaO = Range.clip(2.4 * finalWn, 36.0, omegaOMax);
         motorTurret.setPower(0.0);
     }
@@ -1074,6 +1082,8 @@ public class CalibrateTurretController extends LinearOpMode {
             telemetry.addData("FW dKv/dKs (kRad/s)", "%.4f / %.4f", p.flywheelDeltaKvPerKRadS, p.flywheelDeltaKsPerKRadS);
             telemetry.addData("GAIN k/wN/wO/z/col", "%.3f / %.1f / %.1f / %.2f / %.3f",
                     p.brakingHeadroomKappa, p.omegaN, p.omegaO, p.dampingRatio, p.collocatedBlend);
+            telemetry.addData("SDTOC b/vSoft/BL", "%.2f / %.2f rad/s / %.2f deg",
+                    p.sdTocBrakingBeta, p.sdTocSoftLandingVelRadS, p.measuredBacklashDeg);
             telemetry.addData("I_MAX_PLUG / DCM", "%.1f A / %.3f V", p.maxPluggingCurrentAmps, p.dcmLowDutyBoostVolts);
         } else if (page == 1) {
             telemetry.addLine("=== PHYSICAL & FLYWHEEL DIAGNOSTICS ===");
@@ -1876,6 +1886,14 @@ public class CalibrateTurretController extends LinearOpMode {
                 p.collocatedBlend = clamp(0.08 + 0.08 * qs.backlashDeg, 0.10, 0.22);
             }
 
+            // Composite SD-TOC parameters derived directly from measured backlash, loop jitter & plant alpha
+            double kVAvg = 0.5 * (p.kVCwVoltsPerRadS + p.kVCcwVoltsPerRadS);
+            double alphaAvg = kVAvg / Math.max(1e-4, p.kAVoltsPerRadS2);
+            p.enableSdToc = true;
+            p.measuredBacklashDeg = clamp(qs.backlashDeg, 0.0, 4.0);
+            p.sdTocBrakingBeta = (p99DtSafe > 0.016 || worstLocalBl > 1.2) ? 0.48 : 0.55;
+            p.sdTocSoftLandingVelRadS = clamp(0.095 * alphaAvg, 0.8, 2.8);
+
             // Diagnostic warnings
             if (dynOff.rSquared < 0.85) {
                 warnings.add(String.format(Locale.US, "Low dynamic fit R^2=%.3f (check friction/slips).", dynOff.rSquared));
@@ -1998,6 +2016,10 @@ public class CalibrateTurretController extends LinearOpMode {
             sb.append(String.format(Locale.US, "public static double TURRET_DAMPING_RATIO = %.2f;\n", p.dampingRatio));
             sb.append(String.format(Locale.US, "public static double TURRET_OMEGA_O_RAD_S = %.2f;\n", p.omegaO));
             sb.append(String.format(Locale.US, "public static double TURRET_COLLOCATED_BLEND = %.3f;\n", p.collocatedBlend));
+            sb.append(String.format(Locale.US, "public static boolean TURRET_ENABLE_SDTOC = %s;\n", p.enableSdToc));
+            sb.append(String.format(Locale.US, "public static double TURRET_BACKLASH_DEG = %.3f;\n", p.measuredBacklashDeg));
+            sb.append(String.format(Locale.US, "public static double TURRET_SDTOC_BETA = %.3f;\n", p.sdTocBrakingBeta));
+            sb.append(String.format(Locale.US, "public static double TURRET_SDTOC_VSOFT_RAD_S = %.2f;\n", p.sdTocSoftLandingVelRadS));
             if (verify != null) {
                 sb.append(String.format(Locale.US,
                         "// Verify: %s | maxOS=%.2f deg | maxHoldRms=%.3f deg | maxPos=%.1f deg\n",

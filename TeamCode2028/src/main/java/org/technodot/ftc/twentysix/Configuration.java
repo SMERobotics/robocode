@@ -58,6 +58,12 @@ public class Configuration {
     public static double TURRET_OMEGA_O_RAD_S = 55.2;
     public static double TURRET_COLLOCATED_BLEND = 0.135;
 
+    // Composite Sampled-Data Time-Optimal Control (SD-TOC) parameters
+    public static boolean TURRET_ENABLE_SDTOC = true;
+    public static double TURRET_BACKLASH_DEG = 0.69;
+    public static double TURRET_SDTOC_BETA = 0.55;
+    public static double TURRET_SDTOC_VSOFT_RAD_S = 2.80;
+
     /** Builds a {@link TurretController.Params} instance populated from the calibrated constants above. */
     public static TurretController.Params buildTurretParams() {
         TurretController.Params p = new TurretController.Params();
@@ -92,6 +98,11 @@ public class Configuration {
         p.dampingRatio = TURRET_DAMPING_RATIO;
         p.omegaO = TURRET_OMEGA_O_RAD_S;
         p.collocatedBlend = TURRET_COLLOCATED_BLEND;
+
+        p.enableSdToc = TURRET_ENABLE_SDTOC;
+        p.measuredBacklashDeg = TURRET_BACKLASH_DEG;
+        p.sdTocBrakingBeta = TURRET_SDTOC_BETA;
+        p.sdTocSoftLandingVelRadS = TURRET_SDTOC_VSOFT_RAD_S;
         return p;
     }
 
