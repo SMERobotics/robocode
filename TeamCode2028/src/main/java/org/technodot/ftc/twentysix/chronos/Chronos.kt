@@ -146,8 +146,19 @@ class OrchestrationScope(private val dispatcher: LoopDispatcher) {
      * Runs `start` once, then `tick` and `until` once per tick, and ends when `until` returns `true`.
      * A step with a [name] appears in [Chronos.status] while it runs.
      *
-     * `finally` runs last, also after an exception or a cancellation. It cannot wait, so it always runs
-     * completely. A wait before it, such as a delay after the last shot, belongs at the end of `start`.
+     * `finally` runs last, also after an exception or a cancellation. It cannot wait, so a cancellation
+     * cannot interrupt it. To wait between `until` and `finally`, put the `until` in a nested step:
+     *
+     * ```
+     * step("shoot") {
+     *     start {
+     *         DeviceTransfer.open()
+     *         step { until { shots >= 4 || wait(5.0) } }
+     *         until { wait(1.0) }
+     *     }
+     *     finally { DeviceTransfer.close() }
+     * }
+     * ```
      */
     suspend fun step(name: String? = null, configure: StepBuilder.() -> Unit) {
         val step = StepBuilder().apply(configure)
