@@ -96,5 +96,8 @@ dependencies {
 
     implementation 'dev.frozenmilk.sinister:Sloth:0.3.2'
 
+    // The version that Panels already packages.
+    implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-core:1.8.1'
+
     testImplementation 'junit:junit:4.13.2'
 }
