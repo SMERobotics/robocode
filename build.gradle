@@ -12,6 +12,8 @@ buildscript {
     dependencies {
         // Note for FTC Teams: Do not modify this yourself.
         classpath 'com.android.tools.build:gradle:9.4.0'
+        // AGP bundles Kotlin 2.2, which cannot read libraries built with Kotlin 2.4 such as Sloth and Panels.
+        classpath 'org.jetbrains.kotlin:kotlin-gradle-plugin:2.4.10'
     }
 }
 
