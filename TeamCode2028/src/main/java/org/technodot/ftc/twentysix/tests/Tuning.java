@@ -42,7 +42,7 @@ import static com.pedropathing.utils.Utils.quadraticFit;
  * PedroPathing web tuners adapted from Pedro-Pathing/Quickstart (see LICENSE).
  * https://github.com/Pedro-Pathing/Quickstart/tree/master/TeamCode/src/main/java/org/firstinspires/ftc/teamcode/pedro/procedures
  *
- * Run Mecanum, OctoQuad, then Foresight. Calibration is kept in memory only.
+ * Foresight uses the defaults below until a tuner replaces them for this session.
  * Save the generated configuration snippets before restarting the app.
  */
 public final class Tuning {
@@ -59,7 +59,22 @@ public final class Tuning {
         c.backRightName.set("motorBackRight");
         c.backRightDirection.set(DcMotorSimple.Direction.REVERSE);
     });
-    private static volatile OctoQuadConfig localizerConfig;
+
+    private static volatile OctoQuadConfig localizerConfig = new OctoQuadConfig(c -> {
+        c.name.set("octoquad");
+        c.xPodPort.set(2);
+        c.yPodPort.set(3);
+        c.xPodDirection.set(OctoQuad.EncoderDirection.FORWARD);
+        c.yPodDirection.set(OctoQuad.EncoderDirection.FORWARD);
+        c.encoderResolutionUnit.set(DistanceUnit.INCH);
+        c.ticksPerUnit.set(336.877962768);
+        c.globalDistanceUnit.set(DistanceUnit.INCH);
+        c.offsetUnits.set(DistanceUnit.MM);
+        c.xPodOffset.set(-64.129);
+        c.yPodOffset.set(-141.912);
+        c.i2cRecoveryMode.set(OctoQuad.I2cRecoveryMode.MODE_1_PERIPH_RST_ON_FRAME_ERR);
+        c.headingScalar.set(1.0129368);
+    });
 
     private static Drivetrain drivetrain(HardwareMap map) {
         return new Mecanum(map, drivetrainConfig);
@@ -77,16 +92,7 @@ public final class Tuning {
 
     @Tuner
     public static Procedure foresight() {
-        return new ForesightTuner(map -> new OctoQuadLocalizer(map, localizerConfig), Tuning::drivetrain) {
-            @Override
-            public void run() throws InterruptedException {
-                if (localizerConfig == null) {
-                    abort("Run the OctoQuad Tuner first to calibrate the localizer.");
-                    return;
-                }
-                super.run();
-            }
-        };
+        return new ForesightTuner(map -> new OctoQuadLocalizer(map, localizerConfig), Tuning::drivetrain);
     }
 
     enum Direction {
@@ -216,9 +222,9 @@ public final class Tuning {
         public void run() throws InterruptedException {
             Inputs inputs = inputs("Setup", "Set OctoQuad HardwareMap Name and Odometry Pod Type");
             Inputs.Field<String> octoquadName = inputs.s("HardwareMap Name").withDefault("octoquad");
-            Inputs.Field<Integer> xPort =  inputs.i("Forward Pod Port").withDefault(0);
-            Inputs.Field<Integer> yPort =  inputs.i("Strafe Pod Port").withDefault(1);
-            Inputs.Field<OctoQuadTuner.PodType> podType = inputs.e("Odometry Pod Type", OctoQuadTuner.PodType.class).withDefault(OctoQuadTuner.PodType.FOUR_BAR);
+            Inputs.Field<Integer> xPort = inputs.i("Forward Pod Port").withDefault(localizerConfig.xPodPort.get());
+            Inputs.Field<Integer> yPort = inputs.i("Strafe Pod Port").withDefault(localizerConfig.yPodPort.get());
+            Inputs.Field<OctoQuadTuner.PodType> podType = inputs.e("Odometry Pod Type", OctoQuadTuner.PodType.class).withDefault(OctoQuadTuner.PodType.SWING_ARM);
             Inputs.Field<OctoQuad.I2cRecoveryMode> recoveryMode = inputs.e("Recovery Mode", OctoQuad.I2cRecoveryMode.class).withDefault(OctoQuad.I2cRecoveryMode.MODE_1_PERIPH_RST_ON_FRAME_ERR);
             awaitInputs(inputs);
 
