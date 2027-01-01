@@ -4,6 +4,7 @@ import kotlinx.coroutines.CancellableContinuation
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -53,7 +54,13 @@ class Chronos(orchestration: suspend () -> Unit) {
     private val dispatcher = LoopDispatcher()
     private var failure: Throwable? = null
     private val scope = CoroutineScope(dispatcher + CoroutineExceptionHandler { _, e -> failure = e })
-    private val job = scope.launch { orchestration() }
+    private val job = scope.launch {
+        try {
+            orchestration()
+        } catch (e: TimeoutCancellationException) {
+            failure = e // The handler ignores it because it is a CancellationException.
+        }
+    }
 
     /** `true` until the orchestration completes, fails, or stops. */
     val isActive: Boolean get() = job.isActive
@@ -69,7 +76,7 @@ class Chronos(orchestration: suspend () -> Unit) {
         failure?.let { throw it }
     }
 
-    /** Cancels the orchestration and runs its `finally` blocks, which can no longer wait. */
+    /** Cancels the orchestration and runs its `finally` blocks. */
     fun stop() {
         scope.cancel()
         dispatcher.tick()
@@ -121,7 +128,7 @@ class LoopDispatcher : CoroutineDispatcher() {
 @DslMarker
 annotation class OrchestrationDsl
 
-/** The receiver of `start` and `finally` blocks. */
+/** The receiver of `start` blocks. */
 @OrchestrationDsl
 class OrchestrationScope(private val dispatcher: LoopDispatcher) {
 
@@ -139,7 +146,8 @@ class OrchestrationScope(private val dispatcher: LoopDispatcher) {
      * Runs `start` once, then `tick` and `until` once per tick, and ends when `until` returns `true`.
      * A step with a [name] appears in [Chronos.status] while it runs.
      *
-     * `finally` runs last, also after an exception or a cancellation. After a cancellation, it cannot wait.
+     * `finally` runs last, also after an exception or a cancellation. It cannot wait, so it always runs
+     * completely. A wait before it, such as a delay after the last shot, belongs at the end of `start`.
      */
     suspend fun step(name: String? = null, configure: StepBuilder.() -> Unit) {
         val step = StepBuilder().apply(configure)
@@ -160,12 +168,12 @@ class OrchestrationScope(private val dispatcher: LoopDispatcher) {
             step.startBlock?.invoke(this)
             step.untilBlock?.let { isComplete ->
                 until {
-                    step.tickBlock?.invoke()
+                    step.tickBlock?.invoke(ImmediateScope)
                     isComplete()
                 }
             }
         } finally {
-            step.finallyBlock?.invoke(this)
+            step.finallyBlock?.invoke(ImmediateScope)
         }
     }
 }
@@ -184,11 +192,11 @@ class StepBuilder {
 
     internal var startBlock: (suspend OrchestrationScope.() -> Unit)? = null
         private set
-    internal var tickBlock: (() -> Unit)? = null
+    internal var tickBlock: (ImmediateScope.() -> Unit)? = null
         private set
     internal var untilBlock: (UntilScope.() -> Boolean)? = null
         private set
-    internal var finallyBlock: (suspend OrchestrationScope.() -> Unit)? = null
+    internal var finallyBlock: (ImmediateScope.() -> Unit)? = null
         private set
 
     /** Runs [block] once, before the first tick of the step. */
@@ -198,7 +206,7 @@ class StepBuilder {
     }
 
     /** Runs [block] on each tick, before `until`. */
-    fun tick(block: () -> Unit) {
+    fun tick(block: ImmediateScope.() -> Unit) {
         check(tickBlock == null) { "A step can have only one tick block" }
         tickBlock = block
     }
@@ -210,7 +218,7 @@ class StepBuilder {
     }
 
     /** Runs [block] when the step ends for any reason. */
-    fun finally(block: suspend OrchestrationScope.() -> Unit) {
+    fun finally(block: ImmediateScope.() -> Unit) {
         check(finallyBlock == null) { "A step can have only one finally block" }
         finallyBlock = block
     }
@@ -219,6 +227,10 @@ class StepBuilder {
         check(tickBlock == null || untilBlock != null) { "A step with a tick block must have an until block" }
     }
 }
+
+/** The receiver of `tick` and `finally` blocks. It is empty because these blocks cannot wait. */
+@OrchestrationDsl
+object ImmediateScope
 
 /** The receiver of `until` blocks. */
 @OrchestrationDsl
